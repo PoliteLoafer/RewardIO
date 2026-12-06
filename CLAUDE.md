@@ -21,6 +21,8 @@ together with Docker Compose. The backend is a workspace of three crates: `core`
   them, and also checks the MSRV and the frontend build.
 - After changing a `Cargo.toml` or `Cargo.lock`, also run `cargo audit`
   (`.github/workflows/audit.yml` runs it on every pull request and daily).
+- The CI job names are required status checks on `master`. Renaming a job blocks every pull
+  request until the branch protection lists the new name, so leave them as they are.
 - A new feature comes with tests that check observable behaviour (status, body, stored state,
   side effects), not code that only runs for coverage.
 - When a test fails, fix the code. Change the test only if the test itself is wrong, and say

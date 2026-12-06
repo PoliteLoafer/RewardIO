@@ -86,6 +86,9 @@ Instructions for AI coding agents (Claude Code):
 - `CLAUDE.md` — commands, checks before a change is done, and project conventions.
 - `.claude/rules/` — detailed rules (architecture, Rust, API, database, security); the path-scoped
   ones load when Claude opens matching files.
+- `.claude/skills/` — step-by-step procedures Claude uses on its own or via `/add-endpoint` and
+  `/add-migration`. `add-migration/scripts/check_migration.sh` can also be run by hand to check
+  the newest migration on a scratch database (needs Docker and sqlx-cli).
 
 ## Database Migrations (SQLx)
 

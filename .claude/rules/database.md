@@ -32,5 +32,5 @@ paths:
 - The backend runs pending migrations at startup (`MIGRATOR.run` in `main.rs`) against live
   data, so a migration must work on a filled table: add columns as nullable or with a default.
 - `sqlx::migrate!` embeds the files at compile time; rebuild after adding one.
-- Check every migration with `sqlx migrate run`, `sqlx migrate revert` and `sqlx migrate info`
-  (commands in `README.md`), and add it to the README's "Current migrations" list.
+- New migrations follow the `add-migration` skill, whose script proves on a scratch database
+  that the migration applies on existing rows and that its down file restores the schema.

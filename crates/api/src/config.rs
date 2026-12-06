@@ -1,6 +1,8 @@
 use serde::Deserialize;
+use std::fmt;
 
-#[derive(Debug, Deserialize, Clone)]
+/// Runtime settings, read from defaults, `.env` and the environment.
+#[derive(Deserialize, Clone)]
 pub struct Config {
     pub server_port: u16,
     pub log_level: String,
@@ -17,9 +19,41 @@ pub struct Config {
     pub db_acquire_timeout_secs: u64,
 }
 
+// Written by hand so the auth secret and the database password never reach logs (M-PUBLIC-DEBUG).
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("server_port", &self.server_port)
+            .field("log_level", &self.log_level)
+            .field("log_to_file", &self.log_to_file)
+            .field("log_to_console", &self.log_to_console)
+            .field("log_dir", &self.log_dir)
+            .field("database_path", &self.database_path)
+            .field("auth_secret", &"<redacted>")
+            .field("auth_cookie_secure", &self.auth_cookie_secure)
+            .field("auth_session_ttl_secs", &self.auth_session_ttl_secs)
+            .field("postgres_url", &"<redacted>")
+            .field("db_connect_max_retries", &self.db_connect_max_retries)
+            .field(
+                "db_connect_retry_delay_secs",
+                &self.db_connect_retry_delay_secs,
+            )
+            .field("db_acquire_timeout_secs", &self.db_acquire_timeout_secs)
+            .finish()
+    }
+}
+
 impl Config {
+    /// Loads the configuration; `REWARDIO__*` variables override unprefixed ones.
+    ///
+    /// A `.env` file in the working directory is read first if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a variable cannot be parsed into its field's type.
     pub fn from_env() -> Result<Self, config::ConfigError> {
-        dotenvy::dotenv().ok();
+        // `.env` is optional: in Docker the variables come from the environment.
+        let _ = dotenvy::dotenv();
 
         let builder = config::Config::builder()
             .set_default("server_port", 3000)?
@@ -31,7 +65,10 @@ impl Config {
             .set_default("auth_secret", "dev-only-change-me")?
             .set_default("auth_cookie_secure", true)?
             .set_default("auth_session_ttl_secs", 3600)?
-            .set_default("postgres_url", "postgres://rewardio:rewardio@localhost:5432/rewardio")?
+            .set_default(
+                "postgres_url",
+                "postgres://rewardio:rewardio@localhost:5432/rewardio",
+            )?
             .set_default("db_connect_max_retries", 10)?
             .set_default("db_connect_retry_delay_secs", 2)?
             .set_default("db_acquire_timeout_secs", 5)?
@@ -45,17 +82,9 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
 
     #[test]
     fn test_config_defaults() {
-        unsafe {
-            env::remove_var("SERVER_PORT");
-            env::remove_var("LOG_LEVEL");
-            env::remove_var("REWARDIO__SERVER_PORT");
-            env::remove_var("REWARDIO__LOG_LEVEL");
-        }
-
         let builder = config::Config::builder()
             .set_default("server_port", 3000)
             .unwrap()
@@ -75,7 +104,10 @@ mod tests {
             .unwrap()
             .set_default("auth_session_ttl_secs", 3600)
             .unwrap()
-            .set_default("postgres_url", "postgres://rewardio:rewardio@localhost:5432/rewardio")
+            .set_default(
+                "postgres_url",
+                "postgres://rewardio:rewardio@localhost:5432/rewardio",
+            )
             .unwrap()
             .set_default("db_connect_max_retries", 10)
             .unwrap()
@@ -91,10 +123,11 @@ mod tests {
 
     #[test]
     fn test_config_override() {
-        unsafe {
-            env::set_var("REWARDIO_TEST__SERVER_PORT", "4000");
-            env::set_var("REWARDIO_TEST__LOG_LEVEL", "debug");
-        }
+        // A fixed variable map instead of `env::set_var`, which races with parallel tests.
+        let vars = config::Map::from([
+            ("REWARDIO_TEST__SERVER_PORT".to_string(), "4000".to_string()),
+            ("REWARDIO_TEST__LOG_LEVEL".to_string(), "debug".to_string()),
+        ]);
 
         let builder = config::Config::builder()
             .set_default("server_port", 3000)
@@ -115,7 +148,10 @@ mod tests {
             .unwrap()
             .set_default("auth_session_ttl_secs", 3600)
             .unwrap()
-            .set_default("postgres_url", "postgres://rewardio:rewardio@localhost:5432/rewardio")
+            .set_default(
+                "postgres_url",
+                "postgres://rewardio:rewardio@localhost:5432/rewardio",
+            )
             .unwrap()
             .set_default("db_connect_max_retries", 10)
             .unwrap()
@@ -123,19 +159,43 @@ mod tests {
             .unwrap()
             .set_default("db_acquire_timeout_secs", 5)
             .unwrap()
-            .add_source(config::Environment::with_prefix("REWARDIO_TEST").separator("__"));
+            .add_source(
+                config::Environment::with_prefix("REWARDIO_TEST")
+                    .separator("__")
+                    .source(Some(vars)),
+            );
 
         let config: Config = builder.build().unwrap().try_deserialize().unwrap();
 
-        let server_port = config.server_port;
-        let log_level = config.log_level.clone();
+        assert_eq!(config.server_port, 4000);
+        assert_eq!(config.log_level, "debug");
+    }
 
-        unsafe {
-            env::remove_var("REWARDIO_TEST__SERVER_PORT");
-            env::remove_var("REWARDIO_TEST__LOG_LEVEL");
-        }
+    #[test]
+    fn debug_hides_secrets() {
+        let config = Config {
+            server_port: 3000,
+            log_level: "info".to_string(),
+            log_to_file: false,
+            log_to_console: true,
+            log_dir: "logs".to_string(),
+            database_path: "users.json".to_string(),
+            auth_secret: "jwt-signing-secret".to_string(),
+            auth_cookie_secure: true,
+            auth_session_ttl_secs: 3600,
+            postgres_url: "postgres://rewardio:db-password@db:5432/rewardio".to_string(),
+            db_connect_max_retries: 1,
+            db_connect_retry_delay_secs: 1,
+            db_acquire_timeout_secs: 1,
+        };
 
-        assert_eq!(server_port, 4000);
-        assert_eq!(log_level, "debug");
+        let debug = format!("{config:?}");
+
+        assert!(
+            !debug.contains("jwt-signing-secret"),
+            "secret leaked: {debug}"
+        );
+        assert!(!debug.contains("db-password"), "password leaked: {debug}");
+        assert!(debug.contains("server_port: 3000"));
     }
 }

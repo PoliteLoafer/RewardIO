@@ -3,14 +3,16 @@ use crate::errors::AuthError;
 use crate::repositories::user::UserRepository;
 use async_trait::async_trait;
 use bcrypt::{DEFAULT_COST, hash, verify};
+use std::fmt;
 use std::sync::Arc;
 
 #[async_trait]
-pub trait AuthService: Send + Sync {
+pub trait AuthService: Send + Sync + fmt::Debug {
     async fn sign_up(&self, user: User) -> Result<User, AuthError>;
     async fn sign_in(&self, login: &str, password: &str) -> Result<User, AuthError>;
 }
 
+#[derive(Debug)]
 pub struct AuthServiceImpl {
     pub repository: Arc<dyn UserRepository>,
 }

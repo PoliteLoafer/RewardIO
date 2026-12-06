@@ -8,12 +8,14 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+#[derive(Debug)]
 pub struct JsonUserRepository {
     file_path: PathBuf,
     lock: Arc<Mutex<()>>,
 }
 
 impl JsonUserRepository {
+    #[must_use]
     pub fn new(file_path: PathBuf) -> Self {
         Self {
             file_path,
@@ -76,22 +78,25 @@ impl JsonUserRepository {
     }
 }
 
+#[derive(Debug)]
 pub struct PostgresUserRepository {
     pool: Arc<PgPool>,
 }
 
 impl PostgresUserRepository {
+    #[must_use]
     pub fn new(pool: Arc<PgPool>) -> Self {
         Self { pool }
     }
 
     fn map_sqlx_error(error: sqlx::Error) -> RepositoryError {
-        if let sqlx::Error::Database(db_error) = &error {
-            if db_error.code().as_deref() == Some("23505") {
-                return RepositoryError::Conflict(
-                    "user with same login or email already exists".to_string(),
-                );
-            }
+        // 23505 is PostgreSQL's `unique_violation` SQLSTATE.
+        if let sqlx::Error::Database(db_error) = &error
+            && db_error.code().as_deref() == Some("23505")
+        {
+            return RepositoryError::Conflict(
+                "user with same login or email already exists".to_string(),
+            );
         }
 
         RepositoryError::from(InfraError::from(error))
@@ -199,7 +204,6 @@ impl UserRepository for JsonUserRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewardio_core::UserRole;
     use tempfile::NamedTempFile;
 
     #[tokio::test]
@@ -208,7 +212,7 @@ mod tests {
         let file_path = temp_dir.path().join("non_existent.json");
         let repo = JsonUserRepository::new(file_path);
         let users = repo.load_users().await.unwrap();
-        assert!(users.is_empty());
+        assert_eq!(users, Vec::<User>::new());
     }
 
     #[tokio::test]
@@ -216,7 +220,7 @@ mod tests {
         let temp_file = NamedTempFile::new().unwrap();
         let repo = JsonUserRepository::new(temp_file.path().to_path_buf());
         let users = repo.load_users().await.unwrap();
-        assert!(users.is_empty());
+        assert_eq!(users, Vec::<User>::new());
     }
 
     #[tokio::test]

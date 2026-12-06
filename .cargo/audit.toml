@@ -1,0 +1,23 @@
+# cargo-audit: checks every crate in `Cargo.lock` against the RustSec advisory database
+# (M-STATIC-VERIFICATION). CI runs `cargo audit` on every push and pull request, and daily,
+# because new advisories appear without any change here.
+#
+# cargo-audit reads the lockfile only. A crate can be listed there without being built (for
+# example sqlx's sqlite and mysql drivers); check with `cargo tree -i <crate> --target all`.
+# Fix by updating first (`cargo update -p <crate>`, or a newer version of the crate that pulls
+# it in). Add an ignore entry only when no fixed version can be used, and say why in a comment
+# next to it: what the advisory is about and why it does not reach this service.
+
+[advisories]
+ignore = []
+# Report unmaintained, unsound and notice advisories, not only vulnerabilities.
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[output]
+# Warnings (informational advisories and yanked crates) fail the check, like vulnerabilities.
+deny = ["warnings"]
+quiet = false
+
+[yanked]
+enabled = true
+update_index = true

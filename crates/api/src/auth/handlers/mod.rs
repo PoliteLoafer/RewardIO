@@ -11,10 +11,16 @@ use rewardio_core::AuthError;
 pub async fn signup(State(state): State<AppState>, Json(payload): Json<SignupRequest>) -> Response {
     match state.auth_service.sign_up(payload.into_user()).await {
         Ok(user) => (StatusCode::CREATED, Json(UserResponse::from(user))).into_response(),
-        Err(e) => map_auth_error(e),
+        Err(e) => map_auth_error(&e),
     }
 }
 
+/// Checks the credentials and, on success, sets the auth cookie.
+///
+/// # Panics
+///
+/// Never in practice: the cookie is built from a constant name and a base64url token, which are
+/// always a valid header value.
 pub async fn signin(State(state): State<AppState>, Json(payload): Json<SigninRequest>) -> Response {
     match state
         .auth_service
@@ -45,7 +51,7 @@ pub async fn signin(State(state): State<AppState>, Json(payload): Json<SigninReq
             );
             response
         }
-        Err(e) => map_auth_error(e),
+        Err(e) => map_auth_error(&e),
     }
 }
 
@@ -73,6 +79,11 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
 }
 
+/// Revokes the caller's session, if any, and clears the auth cookie.
+///
+/// # Panics
+///
+/// Never in practice: the clearing cookie is a constant string, always a valid header value.
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(user) = state
         .session_manager
@@ -94,7 +105,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
     response
 }
 
-fn map_auth_error(error: AuthError) -> Response {
+fn map_auth_error(error: &AuthError) -> Response {
     let status = match error {
         AuthError::UserAlreadyExists => StatusCode::BAD_REQUEST,
         AuthError::UserNotFound => StatusCode::NOT_FOUND,

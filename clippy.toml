@@ -1,0 +1,12 @@
+# Clippy configuration; the lint levels are in the root `Cargo.toml` under `[workspace.lints]`.
+
+# The workspace is `publish = false` and has no external users, so clippy also lints public APIs.
+avoid-breaking-exported-api = false
+
+# Tests may unwrap and print; production code may not (see `unwrap_used`, `print_*`).
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+# Product names that `clippy::doc_markdown` would otherwise want in backticks.
+# ".." keeps clippy's default list.
+doc-valid-idents = ["PostgreSQL", "SQLx", "RewardIO", ".."]

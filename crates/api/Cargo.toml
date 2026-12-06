@@ -1,25 +1,34 @@
 [package]
 name = "rewardio-api"
-version = "0.1.0"
-edition = "2024"
+description = "RewardIO HTTP API (Axum): routes, auth sessions, configuration and startup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-rewardio-core = { path = "../core" }
-rewardio-infra = { path = "../infra" }
-axum = "0.8.8"
-tokio = { version = "1.49.0", features = ["full"] }
-tower-http = { version = "0.6.8", features = ["cors", "trace"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
-config = "0.15"
-dotenvy = "0.15"
-sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "postgres"] }
-async-trait = "0.1"
-jsonwebtoken = "9.3"
-uuid = { version = "1.18", features = ["v4"] }
+rewardio-core.workspace = true
+rewardio-infra.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tower-http = { workspace = true, features = ["cors", "trace"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing-appender.workspace = true
+config.workspace = true
+dotenvy.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+async-trait.workspace = true
+# Pure-Rust crypto backend: no C toolchain needed in the Docker build.
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-tower = { version = "0.5.2", features = ["util"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

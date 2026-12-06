@@ -1,14 +1,22 @@
 [package]
 name = "rewardio-core"
-version = "0.1.0"
-edition = "2024"
+description = "RewardIO domain: entities, service and repository traits, business rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-async-trait = "0.1.86"
-thiserror = "2.0.11"
-tracing = "0.1"
-bcrypt = "0.15"
+serde = { workspace = true, features = ["derive"] }
+async-trait.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bcrypt.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+
+[lints]
+workspace = true

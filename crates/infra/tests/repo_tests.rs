@@ -16,8 +16,7 @@ async fn test_json_repo_save_and_find() {
         role: UserRole::User,
     };
 
-    let save_result = repo.save(user.clone()).await;
-    assert!(save_result.is_ok());
+    repo.save(user.clone()).await.unwrap();
 
     let found_user = repo.find_by_login("test").await.unwrap();
     assert!(found_user.is_some());

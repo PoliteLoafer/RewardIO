@@ -5,6 +5,7 @@ use rewardio_core::{
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+#[derive(Debug)]
 struct MockUserRepository {
     users: Mutex<Vec<User>>,
 }
@@ -33,7 +34,7 @@ async fn test_sign_up_success() {
         users: Mutex::new(vec![]),
     });
     let auth_service = AuthServiceImpl {
-        repository: repo.clone(),
+        repository: Arc::<MockUserRepository>::clone(&repo),
     };
 
     let user = User {
@@ -79,7 +80,7 @@ async fn test_sign_in_success() {
         users: Mutex::new(vec![]),
     });
     let auth_service = AuthServiceImpl {
-        repository: repo.clone(),
+        repository: Arc::<MockUserRepository>::clone(&repo),
     };
 
     let user = User {
@@ -103,7 +104,7 @@ async fn test_sign_in_invalid_password() {
         users: Mutex::new(vec![]),
     });
     let auth_service = AuthServiceImpl {
-        repository: repo.clone(),
+        repository: Arc::<MockUserRepository>::clone(&repo),
     };
 
     let user = User {

@@ -2,11 +2,13 @@ use async_trait::async_trait;
 use rewardio_core::{HelloRepository, Message, MessageService, RepositoryError};
 use std::sync::Arc;
 
+#[derive(Debug)]
 pub struct DbMessageService {
     repository: Arc<dyn HelloRepository>,
 }
 
 impl DbMessageService {
+    #[must_use]
     pub fn new(repository: Arc<dyn HelloRepository>) -> Self {
         Self { repository }
     }
@@ -22,8 +24,8 @@ impl MessageService for DbMessageService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewardio_core::HelloRepository;
 
+    #[derive(Debug)]
     struct FakeHelloRepository;
 
     #[async_trait]

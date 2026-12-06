@@ -65,12 +65,27 @@ docker compose run --rm backend cargo test
 
 The frontend is configured to proxy `/api` requests to the backend service.
 
+## Code Quality
+
+The Rust code follows Microsoft's [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/).
+CI runs these checks and fails on any warning:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo audit
+```
+
+The lint set is in the root `Cargo.toml` (`[workspace.lints]`). `cargo audit` checks `Cargo.lock`
+against the RustSec advisory database. Install it once with `cargo install cargo-audit --locked`.
+
 ## AI Collaboration Docs
 
-To improve consistency, quality, and token efficiency when working with AI agents, use:
+Instructions for AI coding agents (Claude Code):
 
-- `PROJECT_STRUCTURE.md` — concise project map and navigation guide.
-- `AI_WORKFLOW_RULES.md` — implementation/validation guardrails and AI best practices.
+- `CLAUDE.md` — commands, checks before a change is done, and project conventions.
+- `.claude/rules/` — detailed rules (architecture, Rust, API, database, security); the path-scoped
+  ones load when Claude opens matching files.
 
 ## Database Migrations (SQLx)
 

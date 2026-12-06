@@ -1,6 +1,6 @@
+use rewardio_api::auth::session::SessionManager;
 use rewardio_api::logger;
 use rewardio_api::{App, AppState, Config};
-use rewardio_api::auth::session::SessionManager;
 use rewardio_core::{AuthService, AuthServiceImpl, MessageService};
 use rewardio_infra::{DbMessageService, PostgresHelloRepository, PostgresUserRepository};
 use sqlx::migrate::Migrator;
@@ -62,7 +62,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = Arc::new(init_db(&config).await?);
 
     let hello_repository = Arc::new(PostgresHelloRepository::new(Arc::clone(&pool)));
-    let message_service = Arc::new(DbMessageService::new(hello_repository)) as Arc<dyn MessageService>;
+    let message_service =
+        Arc::new(DbMessageService::new(hello_repository)) as Arc<dyn MessageService>;
     let user_repo = Arc::new(PostgresUserRepository::new(Arc::clone(&pool)));
     let auth_service = Arc::new(AuthServiceImpl {
         repository: user_repo,
@@ -75,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &config.auth_secret,
             config.auth_session_ttl_secs,
             config.auth_cookie_secure,
-        )),
+        )?),
     };
 
     let app = App::new(config, state);

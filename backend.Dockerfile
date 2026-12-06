@@ -1,5 +1,6 @@
 # Build tooling stage
-FROM rust:1.94-slim as chef
+# Same Debian release as the runtime stage, so the binary links against the same glibc.
+FROM rust:1.100-slim-bookworm as chef
 
 WORKDIR /app
 RUN cargo install cargo-chef

@@ -1,7 +1,7 @@
 use rewardio_core::{User, UserRole};
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct UserResponse {
     pub login: String,
     pub name: String,

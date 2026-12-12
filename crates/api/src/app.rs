@@ -8,12 +8,14 @@ use axum::{
 };
 use tower_http::cors::CorsLayer;
 
+#[derive(Debug)]
 pub struct App {
     pub config: Config,
     pub state: AppState,
 }
 
 impl App {
+    #[must_use]
     pub fn new(config: Config, state: AppState) -> Self {
         Self { config, state }
     }
@@ -33,6 +35,11 @@ impl App {
             .with_state(state)
     }
 
+    /// Serves the API on `0.0.0.0:<server_port>` until the server stops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the port cannot be bound or the server fails.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error>> {
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], self.config.server_port));
 
@@ -75,9 +82,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
+    #[derive(Debug)]
     struct TestMessageService;
 
     #[async_trait]
@@ -109,8 +120,8 @@ mod tests {
             db_acquire_timeout_secs: 1,
         };
 
-        use std::sync::Arc;
-        let message_service = Arc::new(TestMessageService) as Arc<dyn rewardio_core::MessageService>;
+        let message_service =
+            Arc::new(TestMessageService) as Arc<dyn rewardio_core::MessageService>;
         let user_repo = Arc::new(rewardio_infra::JsonUserRepository::new(
             config.database_path.clone().into(),
         ));
@@ -121,21 +132,20 @@ mod tests {
         let state = AppState {
             message_service,
             auth_service,
-            session_manager: Arc::new(crate::auth::session::SessionManager::new(
-                &config.auth_secret,
-                config.auth_session_ttl_secs,
-                config.auth_cookie_secure,
-            )),
+            session_manager: Arc::new(
+                crate::auth::session::SessionManager::new(
+                    &config.auth_secret,
+                    config.auth_session_ttl_secs,
+                    config.auth_cookie_secure,
+                )
+                .unwrap(),
+            ),
         };
 
         let app_obj = App::new(config, state);
         assert_eq!(app_obj.config.server_port, 3001);
 
         let router = app_obj.router();
-
-        use axum::body::Body;
-        use axum::http::{Request, StatusCode};
-        use tower::ServiceExt;
 
         let response = router
             .clone()

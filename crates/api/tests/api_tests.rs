@@ -1,10 +1,10 @@
+use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode, header},
     response::Response,
 };
-use async_trait::async_trait;
 use rewardio_api::{App, AppState};
 use rewardio_core::{AuthService, AuthServiceImpl, Message, MessageService, RepositoryError};
 use rewardio_infra::JsonUserRepository;
@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+#[derive(Debug)]
 struct TestMessageService;
 
 #[async_trait]
@@ -24,6 +25,10 @@ impl MessageService for TestMessageService {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end flow (signup, signin, me, logout, me); each step uses the last one's state"
+)]
 async fn test_signup_and_signin_flow() {
     let message_service = Arc::new(TestMessageService) as Arc<dyn MessageService>;
     let user_repo = Arc::new(JsonUserRepository::new("test_api_users.json".into()));
@@ -34,11 +39,9 @@ async fn test_signup_and_signin_flow() {
     let state = AppState {
         message_service,
         auth_service,
-        session_manager: Arc::new(rewardio_api::auth::session::SessionManager::new(
-            "test-secret",
-            3600,
-            false,
-        )),
+        session_manager: Arc::new(
+            rewardio_api::auth::session::SessionManager::new("test-secret", 3600, false).unwrap(),
+        ),
     };
     let app: Router = App::router_from_state(state);
 
@@ -233,11 +236,9 @@ async fn test_hello_endpoint() {
     let state = AppState {
         message_service,
         auth_service,
-        session_manager: Arc::new(rewardio_api::auth::session::SessionManager::new(
-            "test-secret",
-            3600,
-            false,
-        )),
+        session_manager: Arc::new(
+            rewardio_api::auth::session::SessionManager::new("test-secret", 3600, false).unwrap(),
+        ),
     };
     let app: Router = App::router_from_state(state);
 

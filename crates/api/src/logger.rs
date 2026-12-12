@@ -12,6 +12,7 @@ use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::Subs
 
 static INIT: Once = Once::new();
 
+#[derive(Debug)]
 pub struct LogGuards {
     pub guard: Option<WorkerGuard>,
 }
@@ -19,8 +20,7 @@ pub struct LogGuards {
 fn format_panic_dump(message: &str, location: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let thread = thread::current();
     let thread_name = thread.name().unwrap_or("unnamed");
     let backtrace = Backtrace::force_capture();
@@ -68,6 +68,14 @@ fn can_write_log_file(log_dir: &str, file_name: &str) -> bool {
         .is_ok()
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the logger is not running yet, so stderr is the only channel"
+)]
+fn report_before_logging(message: &str) {
+    eprintln!("{message}");
+}
+
 pub fn init_logger(config: &Config) -> LogGuards {
     let mut guard = None;
     INIT.call_once(|| {
@@ -105,7 +113,7 @@ pub fn init_logger(config: &Config) -> LogGuards {
                             .with_writer(non_blocking)
                             .with_ansi(false)
                             .fmt_fields(fmt::format::debug_fn(|writer, field, value| {
-                                write!(writer, "{}={:?}", field, value)
+                                write!(writer, "{field}={value:?}")
                             }))
                             .with_level(true)
                             .with_target(true)
@@ -117,17 +125,17 @@ pub fn init_logger(config: &Config) -> LogGuards {
                         layers.push(file_layer);
                     }
                     Err(_) => {
-                        eprintln!(
+                        report_before_logging(&format!(
                             "File logging disabled: failed to initialize rolling appender for {}",
                             config.log_dir
-                        );
+                        ));
                     }
                 }
             } else {
-                eprintln!(
+                report_before_logging(&format!(
                     "File logging disabled: log directory/file is not writable: {}",
                     config.log_dir
-                );
+                ));
             }
         }
 
@@ -146,10 +154,10 @@ pub fn init_logger(config: &Config) -> LogGuards {
                 "Unknown panic payload".to_string()
             };
 
-            let location = panic_info
-                .location()
-                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
-                .unwrap_or_else(|| "unknown location".to_string());
+            let location = panic_info.location().map_or_else(
+                || "unknown location".to_string(),
+                |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+            );
 
             tracing::error!(
                 target: "panic",
@@ -169,8 +177,6 @@ pub fn init_logger(config: &Config) -> LogGuards {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use std::path::Path;
 
     #[test]
     fn test_init_logger_no_panic() {

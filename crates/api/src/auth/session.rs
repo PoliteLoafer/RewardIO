@@ -3,6 +3,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use rewardio_core::{User, UserRole};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 
 const AUTH_COOKIE_NAME: &str = "rewardio_auth";
 
+/// Issues, checks and revokes the signed session tokens kept in the auth cookie.
 #[derive(Clone)]
 pub struct SessionManager {
     encoding_key: EncodingKey,
@@ -40,21 +42,45 @@ struct SessionClaims {
     iat: u64,
 }
 
+// Written by hand: the signing keys must never be printed (M-PUBLIC-DEBUG).
+impl fmt::Debug for SessionManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionManager")
+            .field("ttl_seconds", &self.ttl_seconds)
+            .field("cookie_secure", &self.cookie_secure)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionManager {
-    pub fn new(secret: &str, ttl_seconds: u64, cookie_secure: bool) -> Self {
+    /// Creates a manager that signs HS256 tokens with `secret`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `secret` is empty.
+    pub fn new(
+        secret: &str,
+        ttl_seconds: u64,
+        cookie_secure: bool,
+    ) -> Result<Self, jsonwebtoken::errors::Error> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
 
-        Self {
-            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+        Ok(Self {
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())?,
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())?,
             validation,
             ttl_seconds,
             cookie_secure,
             revoked_jti: Arc::new(RwLock::new(HashSet::new())),
-        }
+        })
     }
 
+    /// Signs a session token for `user` that expires after the configured TTL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the claims cannot be encoded or signed.
     pub fn issue_token(&self, user: &User) -> Result<String, jsonwebtoken::errors::Error> {
         let issued_at = now_unix_seconds();
         let claims = SessionClaims {
@@ -89,6 +115,7 @@ impl SessionManager {
         })
     }
 
+    #[must_use]
     pub fn auth_cookie(&self, token: &str) -> String {
         format!(
             "{AUTH_COOKIE_NAME}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
@@ -97,6 +124,7 @@ impl SessionManager {
         )
     }
 
+    #[must_use]
     pub fn clear_auth_cookie(&self) -> String {
         format!(
             "{AUTH_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{}",
@@ -139,4 +167,20 @@ fn now_unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time before unix epoch")
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::errors::ErrorKind;
+
+    #[test]
+    fn empty_secret_is_rejected() {
+        let error = SessionManager::new("", 3600, false).unwrap_err();
+
+        assert!(
+            matches!(error.kind(), ErrorKind::InvalidKeyFormat),
+            "{error:?}"
+        );
+    }
 }

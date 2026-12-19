@@ -56,8 +56,10 @@ run, and give the command so the user can run it.
 
 ## 4. Finish
 
-- Code that reads or writes the changed tables: the PostgreSQL repository in `infra`, and for
-  users also `JsonUserRepository`, which the API tests use.
+- Code that reads or writes the changed tables: the PostgreSQL repository in `infra`, its
+  in-memory twin in `infra/src/memory.rs` (the API tests use it), and
+  `crates/infra/tests/postgres_tests.rs`, which runs against a database when
+  `REWARDIO_TEST_DATABASE_URL` is set.
 - `cargo build -p rewardio-api` (embeds the new files), then fmt, clippy and the workspace tests.
 - Add the migration to the "Current migrations" list in `README.md`.
 - Report the schema change, whether the down file loses data, and the check's result.

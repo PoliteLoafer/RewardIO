@@ -180,21 +180,7 @@ mod tests {
 
     #[test]
     fn test_init_logger_no_panic() {
-        let config = Config {
-            server_port: 3000,
-            log_level: "info".to_string(),
-            log_to_file: false,
-            log_to_console: true,
-            log_dir: "logs/back_logs".to_string(),
-            database_path: "users.json".to_string(),
-            auth_secret: "test-secret".to_string(),
-            auth_cookie_secure: false,
-            auth_session_ttl_secs: 3600,
-            postgres_url: "postgres://rewardio:rewardio@localhost:5432/rewardio".to_string(),
-            db_connect_max_retries: 1,
-            db_connect_retry_delay_secs: 1,
-            db_acquire_timeout_secs: 1,
-        };
+        let config = Config::load(Some(config::Map::new())).unwrap();
 
         let _guards = init_logger(&config);
         let _guards = init_logger(&config);

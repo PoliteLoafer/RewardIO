@@ -45,24 +45,28 @@ looked up there. Clippy enforces the mechanical rules (for example `Debug` on pu
 - A type that holds a secret gets a hand-written `Debug` that prints `<redacted>`, plus a test
   (see `security.md`).
 - Magic values are named constants or carry a comment saying where they come from, like
-  `AUTH_COOKIE_NAME` or SQLSTATE `23505` (M-DOCUMENTED-MAGIC).
+  `HashCost::RECOMMENDED` or SQLSTATE `23505` (M-DOCUMENTED-MAGIC).
 - New names leave out filler words such as `Manager`, `Service` and `Impl` (M-WEASEL-WORDS). Do
   not rename existing items as a drive-by.
 - New log calls are structured (M-LOG-STRUCTURED): values go in named fields and the message
   stays constant, e.g. `tracing::warn!(attempt, error = %error, "failed to connect to postgres")`.
   Existing calls that format values into the message are the older style.
-- Async code must not block: use `tokio::fs` and `tokio::time::sleep`. `AuthServiceImpl` still
-  runs bcrypt on the async worker; that is a known gap, not a pattern.
+- Async code must not block: use `tokio::fs` and `tokio::time::sleep`. CPU-heavy work runs in
+  `spawn_blocking` behind a limit, as `Argon2Hasher::run` does with password hashing.
+- `core` reads the time only through the `Clock` trait, so tests can move it.
 
 ## Tests
 
 - Unit tests sit next to the code in `#[cfg(test)] mod tests`; integration tests live in
   `crates/<crate>/tests/`.
-- `core` services are tested against in-memory mocks of the repository traits
-  (`crates/core/tests/auth_tests.rs`). HTTP behaviour is tested in `crates/api/tests/` through
-  `App::router_from_state` and `tower::ServiceExt::oneshot`, with `JsonUserRepository`.
+- `core` services are tested against in-memory mocks of the repository traits, a fake hasher and
+  a `ManualClock` (`crates/core/tests/common/mod.rs`). HTTP behaviour is tested in
+  `crates/api/tests/` through `App::router_from_state` and `tower::ServiceExt::oneshot`, with the
+  in-memory repositories of `rewardio-infra` (feature `memory`).
+- The PostgreSQL repositories are tested in `crates/infra/tests/postgres_tests.rs` against a real
+  database when `REWARDIO_TEST_DATABASE_URL` is set (CI sets it); without it they are skipped.
 - Assert against known values (status codes, bodies, error variants), not against the code's
   own output (M-TAUTOLOGICAL-TESTS).
 - To test configuration, pass variables with `config::Environment::source`, as the `config.rs`
-  tests do (`env::set_var` needs `unsafe`, which the workspace forbids). Put temporary files in
-  `tempfile` directories, not in the working directory.
+  tests do (`env::set_var` needs `unsafe`, which the workspace forbids). Tests write no files
+  into the working directory.

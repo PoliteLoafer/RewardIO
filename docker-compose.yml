@@ -22,7 +22,6 @@ services:
       - REWARDIO__POSTGRES_URL=postgres://rewardio:rewardio@postgres:5432/rewardio
     volumes:
       - ./logs:/app/logs
-      - ./users.json:/app/users.json
     depends_on:
       - postgres
 

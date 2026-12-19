@@ -4,9 +4,16 @@ pub mod repositories;
 pub mod services;
 
 pub use domain::hello::*;
+pub use domain::login_attempts::*;
+pub use domain::password::*;
+pub use domain::session::*;
 pub use domain::user::*;
 pub use errors::*;
 pub use repositories::hello::*;
+pub use repositories::login_attempts::*;
+pub use repositories::session::*;
 pub use repositories::user::*;
 pub use services::auth::*;
+pub use services::clock::*;
 pub use services::hello::*;
+pub use services::password_hasher::*;

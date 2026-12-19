@@ -1,12 +1,38 @@
 use crate::AppState;
-use crate::auth;
+use crate::auth::handlers as auth;
 use crate::config::Config;
 use crate::hello;
+use crate::security::{rate_limit, same_origin};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::{
-    Router,
-    routing::{get, post},
+    Router, middleware,
+    routing::{get, post, put},
 };
-use tower_http::cors::CorsLayer;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::timeout::TimeoutLayer;
+
+/// Largest request body accepted. Auth requests are a few hundred bytes.
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// A request still running after this long is answered 503. It covers the 5 seconds a sign-in
+/// may wait for a hashing slot, plus the hash and the database.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Headers on every response. The API serves JSON only, so nothing may be cached, sniffed as
+/// another type, framed or allowed to load anything.
+const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
+    (header::CACHE_CONTROL, "no-store"),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (header::REFERRER_POLICY, "no-referrer"),
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; frame-ancestors 'none'",
+    ),
+];
 
 #[derive(Debug)]
 pub struct App {
@@ -25,23 +51,49 @@ impl App {
     }
 
     pub fn router_from_state(state: AppState) -> Router {
-        Router::new()
+        // The routes that check a password or create an account cost a hash each, and are what
+        // a password-guessing script calls: they are rate limited per client address.
+        let password_routes = Router::new()
+            .route("/api/signup", post(auth::signup))
+            .route("/api/signin", post(auth::signin))
+            .route("/api/me/password", put(auth::change_password))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                rate_limit::limit_password_requests,
+            ));
+
+        let router = Router::new()
             .route("/api/hello", get(hello::handlers::hello))
-            .route("/api/signup", post(auth::handlers::signup))
-            .route("/api/signin", post(auth::handlers::signin))
-            .route("/api/me", get(auth::handlers::me))
-            .route("/api/logout", post(auth::handlers::logout))
-            .layer(CorsLayer::permissive())
-            .with_state(state)
+            .route("/api/me", get(auth::me))
+            .route("/api/logout", post(auth::logout))
+            .route("/api/logout-all", post(auth::logout_all))
+            .merge(password_routes)
+            .layer(middleware::from_fn(same_origin::reject_cross_site_writes))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                REQUEST_TIMEOUT,
+            ))
+            .with_state(state);
+
+        SECURITY_HEADERS
+            .into_iter()
+            .fold(router, |router, (name, value)| {
+                router.layer(SetResponseHeaderLayer::if_not_present(
+                    name,
+                    HeaderValue::from_static(value),
+                ))
+            })
     }
 
-    /// Serves the API on `0.0.0.0:<server_port>` until the server stops.
+    /// Serves the API on `0.0.0.0:<server_port>` until Ctrl+C or SIGTERM, then lets the
+    /// requests in flight finish.
     ///
     /// # Errors
     ///
     /// Returns an error if the port cannot be bound or the server fails.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let addr = std::net::SocketAddr::from(([0, 0, 0, 0], self.config.server_port));
+        let addr = SocketAddr::from(([0, 0, 0, 0], self.config.server_port));
 
         tracing::info!(addr = %addr, "listening on server");
 
@@ -74,92 +126,44 @@ impl App {
                 ),
         );
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app).await?;
+        // Connection info gives the rate limiter the client address.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use std::sync::Arc;
-    use tower::ServiceExt;
-
-    #[derive(Debug)]
-    struct TestMessageService;
-
-    #[async_trait]
-    impl rewardio_core::MessageService for TestMessageService {
-        async fn get_hello_message(
-            &self,
-        ) -> Result<rewardio_core::Message, rewardio_core::RepositoryError> {
-            Ok(rewardio_core::Message {
-                message: "Hello from test".to_string(),
-            })
+/// Resolves on Ctrl+C or SIGTERM (what `docker stop` sends).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %error, "cannot listen for Ctrl+C");
+            std::future::pending::<()>().await;
         }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
     }
-
-    #[tokio::test]
-    async fn test_app_new_and_router() {
-        let config = Config {
-            server_port: 3001,
-            log_level: "info".to_string(),
-            log_to_file: false,
-            log_to_console: false,
-            log_dir: "logs/back_logs".to_string(),
-            database_path: "test_app_users.json".to_string(),
-            auth_secret: "test-secret".to_string(),
-            auth_cookie_secure: false,
-            auth_session_ttl_secs: 3600,
-            postgres_url: "postgres://rewardio:rewardio@localhost:5432/rewardio".to_string(),
-            db_connect_max_retries: 1,
-            db_connect_retry_delay_secs: 1,
-            db_acquire_timeout_secs: 1,
-        };
-
-        let message_service =
-            Arc::new(TestMessageService) as Arc<dyn rewardio_core::MessageService>;
-        let user_repo = Arc::new(rewardio_infra::JsonUserRepository::new(
-            config.database_path.clone().into(),
-        ));
-        let auth_service = Arc::new(rewardio_core::AuthServiceImpl {
-            repository: user_repo,
-        }) as Arc<dyn rewardio_core::AuthService>;
-
-        let state = AppState {
-            message_service,
-            auth_service,
-            session_manager: Arc::new(
-                crate::auth::session::SessionManager::new(
-                    &config.auth_secret,
-                    config.auth_session_ttl_secs,
-                    config.auth_cookie_secure,
-                )
-                .unwrap(),
-            ),
-        };
-
-        let app_obj = App::new(config, state);
-        assert_eq!(app_obj.config.server_port, 3001);
-
-        let router = app_obj.router();
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/hello")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let _ = std::fs::remove_file("test_app_users.json");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
+    tracing::info!("shutting down");
 }

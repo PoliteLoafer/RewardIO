@@ -34,17 +34,20 @@ existing endpoints and state the choice in the report; the frontend depends on i
 - Add the method to a repository trait in `core/src/repositories/` and implement it in `infra`.
 - A new table or column: use the `add-migration` skill.
 - Every implementor of a changed trait has to follow: the PostgreSQL repository,
-  `JsonUserRepository` for users, and the test mocks. Find them with `grep -rn "impl <Trait> for" crates`.
-- CI does not cover the PostgreSQL implementation, because the tests need no database. If Docker
-  is available, run `docker compose up --build` and call the endpoint; otherwise say in the
-  report that the PostgreSQL path is untested.
+  the in-memory repository in `infra/src/memory.rs`, and the test mocks in
+  `crates/core/tests/common/mod.rs`. Find them with `grep -rn "impl <Trait> for" crates`.
+- Test the PostgreSQL implementation in `crates/infra/tests/postgres_tests.rs`. Those tests run
+  only when `REWARDIO_TEST_DATABASE_URL` is set (CI sets it); with Docker, point it at a scratch
+  database in the Compose PostgreSQL. If you could not run them, say so in the report.
 
 ## 4. HTTP (`api`)
 
 - A new feature gets `crates/api/src/<feature>/` with `dtos/` (`requests.rs`, `responses.rs`) and
   `handlers/`, declared in `crates/api/src/lib.rs`.
-- Responses use DTOs, never a domain type that holds secrets (`User`). A request DTO with a
-  password or token gets a redacting `Debug` and a test, like `SignupRequest`.
+- Responses use DTOs, never a domain type. A password in a request DTO has the type `Password`
+  (redacted `Debug`); any other secret field gets a hand-written redacting `Debug` and a test.
+- A protected endpoint takes the `AuthUser` extractor. One that checks a password goes behind
+  `limit_password_requests` in `App::router_from_state`.
 - The handler extracts input, calls the service from `AppState`, and returns
   `(StatusCode, Json(dto))`. Errors go through one `map_<feature>_error` function. A 500 says
   "Internal server error" and logs the details.
@@ -57,7 +60,7 @@ existing endpoints and state the choice in the report; the frontend depends on i
 
 In `crates/api/tests/`, go through `App::router_from_state` with `oneshot` and cover the success
 path and every status from step 1. Assert the status and the body, and `Set-Cookie` for auth
-endpoints. Use fakes or `JsonUserRepository` on a temporary file; no PostgreSQL.
+endpoints. Use `TestApp` from `tests/common/mod.rs` (in-memory repositories); no PostgreSQL.
 
 ## 6. Finish
 

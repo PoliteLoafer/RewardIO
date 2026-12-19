@@ -19,24 +19,26 @@ publish = false
 rewardio-core = { path = "crates/core", version = "0.1.0" }
 rewardio-infra = { path = "crates/infra", version = "0.1.0" }
 
+argon2 = { version = "0.6.0", default-features = false }
 async-trait = "0.1.92"
 axum = "0.8.9"
-bcrypt = "0.19.3"
+base64ct = "1.8.3"
 config = "0.15.27"
 dotenvy = "0.15.7"
-jsonwebtoken = "12.0.0"
+getrandom = "0.4.3"
 serde = "1.0.230"
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 sqlx = "0.9.1"
-tempfile = "3.27.0"
 thiserror = "2.0.21"
+time = "0.3.55"
 tokio = "1.54.1"
 tower = "0.5.3"
 tower-http = "0.7.1"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = "0.3.23"
-uuid = "1.29.3"
+zeroize = "1.9.2"
 
 # Lint set from M-STATIC-VERIFICATION (Microsoft Pragmatic Rust Guidelines).
 # Every member opts in with `[lints] workspace = true`. CI runs clippy with `-D warnings`.

@@ -8,11 +8,14 @@ together with Docker Compose. The backend is a workspace of three crates: `core`
 
 - Build: `cargo build --workspace`
 - Test: `cargo test --workspace` (one crate: `cargo test -p rewardio-api`). The tests need no
-  database, and the whole workspace runs in seconds.
+  database, and the whole workspace runs in seconds. The PostgreSQL repository tests
+  (`crates/infra/tests/postgres_tests.rs`) run only when `REWARDIO_TEST_DATABASE_URL` points to a
+  database (CI sets it) and pass without checking anything otherwise.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all`
 - Dependency audit: `cargo audit` (install once with `cargo install cargo-audit --locked`)
 - Run everything: `docker compose up --build`. The backend is on :3000, the frontend on :5173.
+  The backend refuses to start without `PASSWORD_PEPPER` in `.env` (see `.env.example`).
 - Migrations need a running PostgreSQL; the commands are in `README.md` ("Database Migrations").
 
 ## Before a change is done

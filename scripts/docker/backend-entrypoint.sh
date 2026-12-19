@@ -12,6 +12,5 @@ fix_ownership_if_exists() {
 }
 
 fix_ownership_if_exists /app/logs
-fix_ownership_if_exists /app/users.json
 
 exec gosu "$APP_UID:$APP_GID" "$@"

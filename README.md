@@ -103,7 +103,9 @@ against the RustSec advisory database. Install it once with `cargo install cargo
 ## Authentication
 
 Sign-up, sign-in and sessions live in `crates/core/src/services/auth.rs`; the rules behind them
-are in `.claude/rules/security.md`.
+are in `.claude/rules/security.md`. The full description, with class, sequence, state and data
+diagrams, is in [`docs/back/auth/`](docs/back/auth/README.md); the API contract for the frontend
+is [`docs/back/auth/api.md`](docs/back/auth/api.md).
 
 | Method | Path | Success | Errors |
 | --- | --- | --- | --- |

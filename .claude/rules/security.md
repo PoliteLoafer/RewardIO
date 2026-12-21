@@ -1,10 +1,14 @@
 ---
 paths:
   - "crates/api/src/auth/**"
+  - "crates/api/src/security/**"
   - "crates/api/src/config.rs"
   - "crates/api/src/app.rs"
   - "crates/core/src/services/auth.rs"
-  - "crates/core/src/domain/user.rs"
+  - "crates/core/src/domain/**"
+  - "crates/infra/src/password_hasher.rs"
+  - "crates/infra/src/session_repository.rs"
+  - "crates/infra/src/login_attempt_repository.rs"
   - "**/Cargo.toml"
   - "Cargo.lock"
   - ".cargo/audit.toml"
@@ -14,37 +18,75 @@ paths:
 
 # Security rules
 
+A user who reuses a password elsewhere is exposed by a leak here, so assume the database and its
+backups can leak and make that leak useless: no plain passwords, no usable hashes without the
+pepper, no usable session tokens.
+
 ## Sensitive data
 
-Sensitive: passwords, password hashes, session tokens, cookie values, `auth_secret`, and
-`postgres_url` (it contains the database password).
+Sensitive: passwords, password hashes, session tokens and cookie values, the password peppers,
+and `postgres_url` (it contains the database password).
 
 - Never put them in logs, error messages, panic messages or responses.
-- Types that hold one implement `Debug` by hand and print `<redacted>` instead (`User`,
-  `Config`, `SignupRequest`, `SigninRequest`, `SessionManager`), with a test that the value does
-  not appear in the output. A new secret field goes into that redaction and its test.
+- Types that hold one implement `Debug` by hand and print `<redacted>` (`Password`,
+  `PasswordHash`, `SessionToken`, `Pepper`, `Config`), with a test that the value does not appear
+  in the output. A request DTO holds passwords as `Password`, so it can derive `Debug`.
+- Security events are logged with the target `audit` and a `user_id`. Do not log the login of a
+  failed sign-in: people type their password into the login field.
 - `.env` holds real values and is blocked in `.claude/settings.json`; `.env.example` is the
   template.
 
 ## Passwords
 
-- `AuthServiceImpl::sign_up` hashes with bcrypt (`DEFAULT_COST`) before saving, and `sign_in`
-  checks with `bcrypt::verify`. Passwords are never stored, compared or returned in plain text.
-- Sign-in failures should not reveal whether a login exists. Today they do (404 for an unknown
-  login, 401 for a wrong password); fixing it is a known follow-up that changes the API, its
-  tests and the frontend together.
+- `Argon2Hasher` (`infra`) hashes with Argon2id at `HashCost::RECOMMENDED` (64 MiB, 3 passes,
+  1 lane: RFC 9106, OWASP) and keys every hash with a pepper (`REWARDIO__PASSWORD_PEPPER`). The
+  pepper lives only in the environment, so a leaked database cannot be guessed offline. There is
+  no default; the server refuses to start without one.
+- The pepper's id is stored in each hash (`keyid`). To rotate, set a new pepper with a new id and
+  move the old one to `REWARDIO__PASSWORD_PEPPER_PREVIOUS`; each user is rehashed at their next
+  sign-in. Never change the secret behind an id that is in use. Losing the pepper makes every
+  stored password unusable, so it is backed up apart from the database.
+- A stored value that is not an Argon2id hash is an error (500, logged), never a match.
+- Hashing runs in `spawn_blocking`, at most one per CPU. A request that waits more than 5 s for
+  a slot gets 503 instead of queueing without bound.
+- A new password has 15 to 128 characters (NIST SP 800-63B-4, single-factor) and differs from
+  the login and the email. No composition rules. The bounds are `PASSWORD_MIN_CHARS` and
+  `PASSWORD_MAX_CHARS`.
+- Sign-in answers 401 "Invalid login or password" for an unknown login and for a wrong password,
+  and an unknown login still costs one hash (`verify_dummy`), so neither the answer nor the
+  timing shows whether a login exists. Keep both when changing sign-in.
+
+## Guessing
+
+- Per login, `LockoutPolicy::DEFAULT`: 5 failures are free, then the login is locked for 30 s,
+  doubling up to 15 min. An attempt is counted before the password is checked, atomically in the
+  database, so parallel requests cannot get past the limit. Unknown logins are counted too. The
+  cost is that anyone can keep a known login locked; the per-IP limit slows that down.
+- Per IP, 20 requests a minute to the routes that check a password (sign-up, sign-in, password
+  change). The counter is in memory, per instance. `ClientIp` reads `X-Forwarded-For` only for
+  `TRUSTED_PROXY_HOPS` proxies, since anyone can send the header; IPv6 counts per /64.
 
 ## Sessions
 
-- A session is an HS256 JWT in the `rewardio_auth` cookie: `HttpOnly`, `SameSite=Strict`, and
-  `Secure` unless `auth_cookie_secure` is false (only for local plain HTTP). `exp` is validated.
-- Claims carry what the UI needs (login, name, email, role) and never the password or its hash.
-- Logout revokes the token's `jti` in memory: revocation is lost on restart and not shared
-  between instances. Keep that in mind before running more than one backend.
-- `SessionManager::new` rejects an empty secret. The default `dev-only-change-me` is for local
-  development only; deployments set `REWARDIO__AUTH_SECRET`.
-- CORS is `CorsLayer::permissive()` for development. Restrict the origins before the API is
-  exposed, and never combine any-origin with credentials.
+- The cookie holds 32 random bytes from the OS; the database stores only their SHA-256, so a
+  leaked `sessions` table opens no session. Only `SessionCookie` builds the cookie:
+  `__Host-rewardio_session`, `HttpOnly`, `SameSite=Strict`, `Secure`, `Path=/`. With
+  `auth_cookie_secure = false` (plain HTTP other than localhost) it is `rewardio_session`
+  without `Secure`.
+- A session ends after 30 min idle or 12 h in all (`SESSION_*_TIMEOUT_SECS`). The user and their
+  status are read on every request, so blocking a user ends their sessions at once.
+- Sign-in ends the session the request came with (fixation). A password change ends every
+  session of the user and issues a new one. Logout deletes the session row.
+- Protected handlers take the `AuthUser` extractor; they never read the cookie themselves.
+
+## Requests
+
+- `reject_cross_site_writes` refuses writes from other sites (`Sec-Fetch-Site`, else `Origin`
+  against `Host`). There is no CORS layer: the browser reaches the API on the frontend's origin
+  through the Vite proxy. If CORS is ever needed, list the origins; never allow any origin with
+  credentials.
+- `App::router_from_state` sets the security headers, a 16 KiB body limit and a 15 s timeout.
+  A route added there gets them all.
 
 ## Dependencies
 

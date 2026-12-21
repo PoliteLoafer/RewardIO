@@ -8,11 +8,14 @@ together with Docker Compose. The backend is a workspace of three crates: `core`
 
 - Build: `cargo build --workspace`
 - Test: `cargo test --workspace` (one crate: `cargo test -p rewardio-api`). The tests need no
-  database, and the whole workspace runs in seconds.
+  database, and the whole workspace runs in seconds. The PostgreSQL repository tests
+  (`crates/infra/tests/postgres_tests.rs`) run only when `REWARDIO_TEST_DATABASE_URL` points to a
+  database (CI sets it) and pass without checking anything otherwise.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all`
 - Dependency audit: `cargo audit` (install once with `cargo install cargo-audit --locked`)
 - Run everything: `docker compose up --build`. The backend is on :3000, the frontend on :5173.
+  The backend refuses to start without `PASSWORD_PEPPER` in `.env` (see `.env.example`).
 - Migrations need a running PostgreSQL; the commands are in `README.md` ("Database Migrations").
 
 ## Before a change is done
@@ -23,6 +26,8 @@ together with Docker Compose. The backend is a workspace of three crates: `core`
   (`.github/workflows/audit.yml` runs it on every pull request and daily).
 - The CI job names are required status checks on `master`. Renaming a job blocks every pull
   request until the branch protection lists the new name, so leave them as they are.
+- A change to authentication (an endpoint, a status, a rule, a table) updates `docs/back/auth/`
+  in the same change; `api.md` there is the contract the frontend is built against.
 - A new feature comes with tests that check observable behaviour (status, body, stored state,
   side effects), not code that only runs for coverage.
 - When a test fails, fix the code. Change the test only if the test itself is wrong, and say

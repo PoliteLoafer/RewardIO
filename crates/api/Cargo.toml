@@ -1,6 +1,6 @@
 [package]
 name = "rewardio-api"
-description = "RewardIO HTTP API (Axum): routes, auth sessions, configuration and startup"
+description = "RewardIO HTTP API (Axum): routes, session cookies, configuration and startup"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ rewardio-core.workspace = true
 rewardio-infra.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["full"] }
-tower-http = { workspace = true, features = ["cors", "trace"] }
+tower-http = { workspace = true, features = ["set-header", "timeout", "trace"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tracing.workspace = true
@@ -22,12 +22,10 @@ tracing-appender.workspace = true
 config.workspace = true
 dotenvy.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
-async-trait.workspace = true
-# Pure-Rust crypto backend: no C toolchain needed in the Docker build.
-jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
-uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+rewardio-infra = { workspace = true, features = ["memory"] }
+async-trait.workspace = true
 tower = { workspace = true, features = ["util"] }
 
 [lints]

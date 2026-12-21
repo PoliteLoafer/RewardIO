@@ -1,6 +1,7 @@
 use rewardio_core::{User, UserRole};
 use serde::Serialize;
 
+/// What the API shows of a user: never the id, the status or anything about the password.
 #[derive(Serialize, Debug)]
 pub struct UserResponse {
     pub login: String,

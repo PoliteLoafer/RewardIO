@@ -1,53 +1,37 @@
-use rewardio_core::{User, UserRole};
+use rewardio_core::{Password, SignUp};
 use serde::Deserialize;
-use std::fmt;
 
-#[derive(Deserialize)]
+// `Password` hides itself in `Debug`, so these DTOs can derive it.
+
+#[derive(Deserialize, Debug)]
 pub struct SignupRequest {
     pub login: String,
-    pub password: String,
+    pub password: Password,
     pub name: String,
     pub email: String,
 }
 
-impl SignupRequest {
-    #[must_use]
-    pub fn into_user(self) -> User {
-        User {
-            login: self.login,
-            password: self.password,
-            name: self.name,
-            email: self.email,
-            role: UserRole::User,
+impl From<SignupRequest> for SignUp {
+    fn from(request: SignupRequest) -> Self {
+        Self {
+            login: request.login,
+            password: request.password,
+            name: request.name,
+            email: request.email,
         }
     }
 }
 
-// The request DTOs carry the plain-text password, so `Debug` is written by hand (M-PUBLIC-DEBUG).
-impl fmt::Debug for SignupRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SignupRequest")
-            .field("login", &self.login)
-            .field("password", &"<redacted>")
-            .field("name", &self.name)
-            .field("email", &self.email)
-            .finish()
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub struct SigninRequest {
     pub login: String,
-    pub password: String,
+    pub password: Password,
 }
 
-impl fmt::Debug for SigninRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SigninRequest")
-            .field("login", &self.login)
-            .field("password", &"<redacted>")
-            .finish()
-    }
+#[derive(Deserialize, Debug)]
+pub struct ChangePasswordRequest {
+    pub current_password: Password,
+    pub new_password: Password,
 }
 
 #[cfg(test)]
@@ -56,23 +40,25 @@ mod tests {
 
     #[test]
     fn debug_hides_passwords() {
-        let signup = SignupRequest {
-            login: "alice".to_string(),
-            password: "plain-text-password".to_string(),
-            name: "Alice".to_string(),
-            email: "alice@example.com".to_string(),
-        };
-        let signin = SigninRequest {
-            login: "alice".to_string(),
-            password: "plain-text-password".to_string(),
-        };
+        let signup: SignupRequest = serde_json::from_value(serde_json::json!({
+            "login": "alice",
+            "password": "plain-text-password",
+            "name": "Alice",
+            "email": "alice@example.com",
+        }))
+        .unwrap();
+        let change: ChangePasswordRequest = serde_json::from_value(serde_json::json!({
+            "current_password": "plain-text-password",
+            "new_password": "plain-text-password",
+        }))
+        .unwrap();
 
-        for debug in [format!("{signup:?}"), format!("{signin:?}")] {
+        for debug in [format!("{signup:?}"), format!("{change:?}")] {
             assert!(
                 !debug.contains("plain-text-password"),
                 "password leaked: {debug}"
             );
-            assert!(debug.contains("alice"));
         }
+        assert_eq!(signup.password.expose(), "plain-text-password");
     }
 }

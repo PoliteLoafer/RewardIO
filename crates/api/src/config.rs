@@ -1,3 +1,5 @@
+use rewardio_core::SessionPolicy;
+use rewardio_infra::Pepper;
 use serde::Deserialize;
 use std::fmt;
 
@@ -9,17 +11,23 @@ pub struct Config {
     pub log_to_file: bool,
     pub log_to_console: bool,
     pub log_dir: String,
-    pub database_path: String,
-    pub auth_secret: String,
-    pub auth_cookie_secure: bool,
-    pub auth_session_ttl_secs: u64,
     pub postgres_url: String,
     pub db_connect_max_retries: u32,
     pub db_connect_retry_delay_secs: u64,
     pub db_acquire_timeout_secs: u64,
+    /// The password pepper, `<id>:<base64 secret>`. Required; see [`Config::peppers`].
+    pub password_pepper: String,
+    /// The pepper before the last rotation, in the same form, or empty.
+    pub password_pepper_previous: String,
+    pub auth_cookie_secure: bool,
+    pub session_idle_timeout_secs: u64,
+    pub session_absolute_timeout_secs: u64,
+    /// How many reverse proxies in front of the server append to `X-Forwarded-For`. 0 means
+    /// clients connect directly, and the header is ignored (anyone can send it).
+    pub trusted_proxy_hops: usize,
 }
 
-// Written by hand so the auth secret and the database password never reach logs (M-PUBLIC-DEBUG).
+// Written by hand so the peppers and the database password never reach logs (M-PUBLIC-DEBUG).
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -28,10 +36,6 @@ impl fmt::Debug for Config {
             .field("log_to_file", &self.log_to_file)
             .field("log_to_console", &self.log_to_console)
             .field("log_dir", &self.log_dir)
-            .field("database_path", &self.database_path)
-            .field("auth_secret", &"<redacted>")
-            .field("auth_cookie_secure", &self.auth_cookie_secure)
-            .field("auth_session_ttl_secs", &self.auth_session_ttl_secs)
             .field("postgres_url", &"<redacted>")
             .field("db_connect_max_retries", &self.db_connect_max_retries)
             .field(
@@ -39,6 +43,15 @@ impl fmt::Debug for Config {
                 &self.db_connect_retry_delay_secs,
             )
             .field("db_acquire_timeout_secs", &self.db_acquire_timeout_secs)
+            .field("password_pepper", &"<redacted>")
+            .field("password_pepper_previous", &"<redacted>")
+            .field("auth_cookie_secure", &self.auth_cookie_secure)
+            .field("session_idle_timeout_secs", &self.session_idle_timeout_secs)
+            .field(
+                "session_absolute_timeout_secs",
+                &self.session_absolute_timeout_secs,
+            )
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .finish()
     }
 }
@@ -54,17 +67,19 @@ impl Config {
     pub fn from_env() -> Result<Self, config::ConfigError> {
         // `.env` is optional: in Docker the variables come from the environment.
         let _ = dotenvy::dotenv();
+        Self::load(None)
+    }
 
-        let builder = config::Config::builder()
+    /// Reads the variables from `vars` instead of the process environment when given (tests).
+    pub(crate) fn load(
+        vars: Option<config::Map<String, String>>,
+    ) -> Result<Self, config::ConfigError> {
+        config::Config::builder()
             .set_default("server_port", 3000)?
             .set_default("log_level", "info")?
             .set_default("log_to_file", false)?
             .set_default("log_to_console", true)?
             .set_default("log_dir", "logs/back_logs")?
-            .set_default("database_path", "users.json")?
-            .set_default("auth_secret", "dev-only-change-me")?
-            .set_default("auth_cookie_secure", true)?
-            .set_default("auth_session_ttl_secs", 3600)?
             .set_default(
                 "postgres_url",
                 "postgres://rewardio:rewardio@localhost:5432/rewardio",
@@ -72,10 +87,58 @@ impl Config {
             .set_default("db_connect_max_retries", 10)?
             .set_default("db_connect_retry_delay_secs", 2)?
             .set_default("db_acquire_timeout_secs", 5)?
-            .add_source(config::Environment::default())
-            .add_source(config::Environment::with_prefix("REWARDIO").separator("__"));
+            // No default pepper: a value known from the source code would protect nothing.
+            .set_default("password_pepper", "")?
+            .set_default("password_pepper_previous", "")?
+            .set_default("auth_cookie_secure", true)?
+            // 30 minutes idle, 12 hours at most (OWASP Session Management Cheat Sheet).
+            .set_default("session_idle_timeout_secs", 30 * 60)?
+            .set_default("session_absolute_timeout_secs", 12 * 60 * 60)?
+            .set_default("trusted_proxy_hops", 0)?
+            .add_source(config::Environment::default().source(vars.clone()))
+            .add_source(
+                config::Environment::with_prefix("REWARDIO")
+                    .separator("__")
+                    .source(vars),
+            )
+            .build()?
+            .try_deserialize()
+    }
 
-        builder.build()?.try_deserialize()
+    /// The current pepper and, during a rotation, the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the current pepper is missing or either one is malformed. The
+    /// server must not start then: hashes made without the pepper would be weaker for good.
+    pub fn peppers(&self) -> Result<(Pepper, Option<Pepper>), String> {
+        if self.password_pepper.trim().is_empty() {
+            return Err("REWARDIO__PASSWORD_PEPPER is not set; create one with: \
+                 echo \"v1:$(openssl rand -base64 32)\""
+                .to_string());
+        }
+        let current = Pepper::parse(&self.password_pepper)
+            .map_err(|error| format!("REWARDIO__PASSWORD_PEPPER: {error}"))?;
+
+        let previous = if self.password_pepper_previous.trim().is_empty() {
+            None
+        } else {
+            Some(
+                Pepper::parse(&self.password_pepper_previous)
+                    .map_err(|error| format!("REWARDIO__PASSWORD_PEPPER_PREVIOUS: {error}"))?,
+            )
+        };
+        Ok((current, previous))
+    }
+
+    /// # Errors
+    ///
+    /// Returns a message if the session timeouts are zero or contradict each other.
+    pub fn session_policy(&self) -> Result<SessionPolicy, String> {
+        SessionPolicy::from_secs(
+            self.session_idle_timeout_secs,
+            self.session_absolute_timeout_secs,
+        )
     }
 }
 
@@ -83,118 +146,95 @@ impl Config {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_config_defaults() {
-        let builder = config::Config::builder()
-            .set_default("server_port", 3000)
-            .unwrap()
-            .set_default("log_level", "info")
-            .unwrap()
-            .set_default("log_to_file", false)
-            .unwrap()
-            .set_default("log_to_console", true)
-            .unwrap()
-            .set_default("log_dir", "logs/back_logs")
-            .unwrap()
-            .set_default("database_path", "users.json")
-            .unwrap()
-            .set_default("auth_secret", "dev-only-change-me")
-            .unwrap()
-            .set_default("auth_cookie_secure", true)
-            .unwrap()
-            .set_default("auth_session_ttl_secs", 3600)
-            .unwrap()
-            .set_default(
-                "postgres_url",
-                "postgres://rewardio:rewardio@localhost:5432/rewardio",
-            )
-            .unwrap()
-            .set_default("db_connect_max_retries", 10)
-            .unwrap()
-            .set_default("db_connect_retry_delay_secs", 2)
-            .unwrap()
-            .set_default("db_acquire_timeout_secs", 5)
-            .unwrap();
+    /// 32 bytes of 0x01, in base64.
+    const SECRET: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
-        let config: Config = builder.build().unwrap().try_deserialize().unwrap();
-        assert_eq!(config.server_port, 3000);
-        assert_eq!(config.log_level, "info");
+    fn load(vars: &[(&str, &str)]) -> Config {
+        // A fixed variable map instead of `env::set_var`, which races with parallel tests.
+        let vars = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        Config::load(Some(vars)).unwrap()
     }
 
     #[test]
-    fn test_config_override() {
-        // A fixed variable map instead of `env::set_var`, which races with parallel tests.
-        let vars = config::Map::from([
-            ("REWARDIO_TEST__SERVER_PORT".to_string(), "4000".to_string()),
-            ("REWARDIO_TEST__LOG_LEVEL".to_string(), "debug".to_string()),
+    fn defaults() {
+        let config = load(&[]);
+
+        assert_eq!(config.server_port, 3000);
+        assert!(config.auth_cookie_secure);
+        assert_eq!(config.session_idle_timeout_secs, 1800);
+        assert_eq!(config.session_absolute_timeout_secs, 43_200);
+        assert_eq!(config.trusted_proxy_hops, 0);
+    }
+
+    #[test]
+    fn prefixed_variables_override_plain_ones() {
+        let config = load(&[
+            ("SERVER_PORT", "4000"),
+            ("REWARDIO__SERVER_PORT", "5000"),
+            ("LOG_LEVEL", "debug"),
         ]);
 
-        let builder = config::Config::builder()
-            .set_default("server_port", 3000)
-            .unwrap()
-            .set_default("log_level", "info")
-            .unwrap()
-            .set_default("log_to_file", false)
-            .unwrap()
-            .set_default("log_to_console", true)
-            .unwrap()
-            .set_default("log_dir", "logs/back_logs")
-            .unwrap()
-            .set_default("database_path", "users.json")
-            .unwrap()
-            .set_default("auth_secret", "dev-only-change-me")
-            .unwrap()
-            .set_default("auth_cookie_secure", true)
-            .unwrap()
-            .set_default("auth_session_ttl_secs", 3600)
-            .unwrap()
-            .set_default(
-                "postgres_url",
-                "postgres://rewardio:rewardio@localhost:5432/rewardio",
-            )
-            .unwrap()
-            .set_default("db_connect_max_retries", 10)
-            .unwrap()
-            .set_default("db_connect_retry_delay_secs", 2)
-            .unwrap()
-            .set_default("db_acquire_timeout_secs", 5)
-            .unwrap()
-            .add_source(
-                config::Environment::with_prefix("REWARDIO_TEST")
-                    .separator("__")
-                    .source(Some(vars)),
-            );
-
-        let config: Config = builder.build().unwrap().try_deserialize().unwrap();
-
-        assert_eq!(config.server_port, 4000);
+        assert_eq!(config.server_port, 5000);
         assert_eq!(config.log_level, "debug");
     }
 
     #[test]
+    fn the_server_refuses_to_start_without_a_pepper() {
+        let error = load(&[]).peppers().unwrap_err();
+
+        assert!(
+            error.starts_with("REWARDIO__PASSWORD_PEPPER is not set"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn peppers_are_parsed() {
+        let current = format!("v2:{SECRET}");
+        let previous = format!("v1:{SECRET}");
+
+        let config = load(&[
+            ("REWARDIO__PASSWORD_PEPPER", current.as_str()),
+            ("REWARDIO__PASSWORD_PEPPER_PREVIOUS", previous.as_str()),
+        ]);
+        let (_, previous) = config.peppers().unwrap();
+        assert!(previous.is_some());
+
+        let malformed = load(&[("REWARDIO__PASSWORD_PEPPER", "v1:short")]);
+        assert_eq!(
+            malformed.peppers().unwrap_err(),
+            "REWARDIO__PASSWORD_PEPPER: a pepper secret must be base64"
+        );
+    }
+
+    #[test]
+    fn contradictory_session_timeouts_are_refused() {
+        let config = load(&[
+            ("SESSION_IDLE_TIMEOUT_SECS", "7200"),
+            ("SESSION_ABSOLUTE_TIMEOUT_SECS", "3600"),
+        ]);
+
+        config.session_policy().unwrap_err();
+    }
+
+    #[test]
     fn debug_hides_secrets() {
-        let config = Config {
-            server_port: 3000,
-            log_level: "info".to_string(),
-            log_to_file: false,
-            log_to_console: true,
-            log_dir: "logs".to_string(),
-            database_path: "users.json".to_string(),
-            auth_secret: "jwt-signing-secret".to_string(),
-            auth_cookie_secure: true,
-            auth_session_ttl_secs: 3600,
-            postgres_url: "postgres://rewardio:db-password@db:5432/rewardio".to_string(),
-            db_connect_max_retries: 1,
-            db_connect_retry_delay_secs: 1,
-            db_acquire_timeout_secs: 1,
-        };
+        let pepper = format!("v1:{SECRET}");
+        let config = load(&[
+            ("REWARDIO__PASSWORD_PEPPER", pepper.as_str()),
+            ("REWARDIO__PASSWORD_PEPPER_PREVIOUS", pepper.as_str()),
+            (
+                "POSTGRES_URL",
+                "postgres://rewardio:db-password@db:5432/rewardio",
+            ),
+        ]);
 
         let debug = format!("{config:?}");
 
-        assert!(
-            !debug.contains("jwt-signing-secret"),
-            "secret leaked: {debug}"
-        );
+        assert!(!debug.contains(SECRET), "pepper leaked: {debug}");
         assert!(!debug.contains("db-password"), "password leaked: {debug}");
         assert!(debug.contains("server_port: 3000"));
     }

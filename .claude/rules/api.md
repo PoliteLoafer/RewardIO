@@ -12,33 +12,34 @@ paths:
 - Routes are registered in `App::router_from_state` (`app.rs`), all under `/api/`. Tests build
   the router from that function, so a route or layer that must be tested cannot be added only
   in `App::run` (which adds the trace layer).
-- Successful responses are `(StatusCode, Json(dto))`. Errors are JSON `{ "error": "<message>" }`.
+- Successful responses are `(StatusCode, Json(dto))`. Errors are JSON `{ "error": "<message>" }`,
+  built with `error::error_response`.
 - Each feature maps its service errors to statuses in one function, like `map_auth_error`:
-  `UserAlreadyExists` → 400, `UserNotFound` → 404, `InvalidPassword` → 401, `Repository` → 500.
-  Changing a status or an error message is an API change: update the tests and the frontend.
-- A 500 response says "Internal server error" and nothing more; the details go to the log (as in
-  `signin` when a token cannot be issued). Never put SQL, IO or file path text in a response.
-  `map_auth_error` and the `hello` handler still return the repository error text; that is a
-  known gap, not a pattern.
+  `InvalidInput` → 400, `InvalidCredentials` → 401, `AccountBlocked` and `WrongCurrentPassword`
+  → 403 (the session is fine, so not 401), `AlreadyExists` → 409, `TooManyAttempts` → 429 and
+  `Busy` → 503, both with `Retry-After`; `Repository` and `Internal` → 500. Changing a status or
+  an error message is an API change: update the tests and the frontend.
+- A 500 response says "Internal server error" and nothing more; the details go to the log (as
+  `map_auth_error` and the `hello` handler do). Never put SQL, IO or file path text in a response.
 
 ## DTOs
 
 - Request DTOs (`Deserialize`) live in `<feature>/dtos/requests.rs`, response DTOs (`Serialize`)
-  in `responses.rs`. Never serialize a domain `User`: it holds the password hash. Use
-  `UserResponse` or a DTO of your own.
-- DTOs that carry a password or token have a hand-written `Debug` that redacts it, as
-  `SignupRequest` and `SigninRequest` do.
+  in `responses.rs`. Never serialize a domain type; use `UserResponse` or a DTO of your own.
+- A password field has the type `Password`, whose `Debug` is redacted, so the DTO can derive
+  `Debug`. Any other secret field needs a hand-written `Debug` (see `security.md`).
 
 ## Authentication
 
-- Protected endpoints get the caller with
-  `state.session_manager.authorized_user_from_headers(&headers)`. When it returns `None`, answer
-  401 `{ "error": "Unauthorized" }`, as `me` does.
-- Only `SessionManager` builds auth cookies (`auth_cookie`, `clear_auth_cookie`); see
-  `security.md`.
+- A protected handler takes the `AuthUser` extractor (`auth/extract.rs`), which answers 401
+  `{ "error": "Unauthorized" }` by itself when there is no live session.
+- Only `SessionCookie` builds, clears and reads the session cookie; see `security.md`.
+- A route that checks a password goes in the group behind `limit_password_requests` in
+  `App::router_from_state`.
 
 ## Tests
 
 Each endpoint has tests in `crates/api/tests/` that go through `App::router_from_state` with
 `oneshot`, for the success path and every error status it can return. Assert the status and the
-body, and for auth also the `Set-Cookie` header.
+body, and for auth also the `Set-Cookie` header. `TestApp` (`tests/common/mod.rs`) wires the
+router like `main.rs`, with the in-memory repositories and a cheap Argon2 cost.

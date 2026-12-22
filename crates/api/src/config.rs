@@ -1,5 +1,5 @@
 use rewardio_core::SessionPolicy;
-use rewardio_infra::Pepper;
+use rewardio_infra::{MailSettings, Pepper};
 use serde::Deserialize;
 use std::fmt;
 
@@ -25,9 +25,16 @@ pub struct Config {
     /// How many reverse proxies in front of the server append to `X-Forwarded-For`. 0 means
     /// clients connect directly, and the header is ignored (anyone can send it).
     pub trusted_proxy_hops: usize,
+    /// Where emails go out through; see [`MailSettings::smtp_url`]. Holds the SMTP password.
+    pub smtp_url: String,
+    /// The `From` of the emails, e.g. `RewardIO <no-reply@example.com>`.
+    pub mail_from: String,
+    /// The address of the site that emailed links open.
+    pub public_url: String,
 }
 
-// Written by hand so the peppers and the database password never reach logs (M-PUBLIC-DEBUG).
+// Written by hand so the peppers and the database and SMTP passwords never reach logs
+// (M-PUBLIC-DEBUG).
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -52,6 +59,9 @@ impl fmt::Debug for Config {
                 &self.session_absolute_timeout_secs,
             )
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("smtp_url", &"<redacted>")
+            .field("mail_from", &self.mail_from)
+            .field("public_url", &self.public_url)
             .finish()
     }
 }
@@ -95,6 +105,11 @@ impl Config {
             .set_default("session_idle_timeout_secs", 30 * 60)?
             .set_default("session_absolute_timeout_secs", 12 * 60 * 60)?
             .set_default("trusted_proxy_hops", 0)?
+            // Mailpit, the local mail catcher that `docker-compose.yml` runs: nothing reaches a
+            // real mailbox until these point to a mail service and the site's real address.
+            .set_default("smtp_url", "smtp://localhost:1025")?
+            .set_default("mail_from", "RewardIO <no-reply@rewardio.localhost>")?
+            .set_default("public_url", "http://localhost:5173")?
             .add_source(config::Environment::default().source(vars.clone()))
             .add_source(
                 config::Environment::with_prefix("REWARDIO")
@@ -129,6 +144,15 @@ impl Config {
             )
         };
         Ok((current, previous))
+    }
+
+    #[must_use]
+    pub fn mail_settings(&self) -> MailSettings {
+        MailSettings {
+            smtp_url: self.smtp_url.clone(),
+            from: self.mail_from.clone(),
+            public_url: self.public_url.clone(),
+        }
     }
 
     /// # Errors
@@ -167,6 +191,8 @@ mod tests {
         assert_eq!(config.session_idle_timeout_secs, 1800);
         assert_eq!(config.session_absolute_timeout_secs, 43_200);
         assert_eq!(config.trusted_proxy_hops, 0);
+        assert_eq!(config.smtp_url, "smtp://localhost:1025");
+        assert_eq!(config.public_url, "http://localhost:5173");
     }
 
     #[test]
@@ -230,12 +256,14 @@ mod tests {
                 "POSTGRES_URL",
                 "postgres://rewardio:db-password@db:5432/rewardio",
             ),
+            ("SMTP_URL", "smtps://rewardio:smtp-password@mail.example"),
         ]);
 
         let debug = format!("{config:?}");
 
         assert!(!debug.contains(SECRET), "pepper leaked: {debug}");
         assert!(!debug.contains("db-password"), "password leaked: {debug}");
+        assert!(!debug.contains("smtp-password"), "password leaked: {debug}");
         assert!(debug.contains("server_port: 3000"));
     }
 }

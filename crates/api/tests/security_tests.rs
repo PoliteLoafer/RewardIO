@@ -133,6 +133,32 @@ async fn signup_counts_against_the_same_limit() {
 }
 
 #[tokio::test]
+async fn routes_that_send_or_use_emailed_links_are_rate_limited() {
+    for (uri, body) in [
+        (
+            "/api/password/forgot",
+            json!({ "email": "alice@example.com" }),
+        ),
+        (
+            "/api/password/reset",
+            json!({ "token": "x", "new_password": "x" }),
+        ),
+        ("/api/email/verify", json!({ "token": "x" })),
+        ("/api/me/verification-email", json!({})),
+    ] {
+        let app = TestApp::with(Settings {
+            requests_per_minute: 1,
+            ..Settings::default()
+        });
+
+        app.post(uri, body.clone(), None).await;
+        let limited = app.post(uri, body, None).await;
+
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn reading_the_session_is_not_rate_limited() {
     let app = TestApp::with(Settings {
         requests_per_minute: 1,

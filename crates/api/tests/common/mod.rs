@@ -14,11 +14,12 @@ use rewardio_api::security::client_ip::ClientIp;
 use rewardio_api::security::rate_limit::RateLimiter;
 use rewardio_api::{App, AppState};
 use rewardio_core::{
-    AuthServiceImpl, LockoutPolicy, Message, MessageService, RepositoryError, SessionPolicy,
-    SystemClock, UserRepository,
+    AuthServiceImpl, EmailLinkPolicy, LinkPurpose, LockoutPolicy, Message, MessageService,
+    RepositoryError, SessionPolicy, SystemClock, UserRepository,
 };
 use rewardio_infra::memory::{
-    InMemoryLoginAttemptRepository, InMemorySessionRepository, InMemoryUserRepository,
+    InMemoryEmailLinkRepository, InMemoryLoginAttemptRepository, InMemorySessionRepository,
+    InMemoryUserRepository, RecordingMailer,
 };
 use rewardio_infra::{Argon2Hasher, HashCost, Pepper};
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ pub struct Settings {
     pub cookie_secure: bool,
     pub requests_per_minute: u32,
     pub trusted_proxy_hops: usize,
+    pub email_link_policy: EmailLinkPolicy,
     /// Replaces the in-memory user repository, e.g. with one that fails.
     pub users: Option<Arc<dyn UserRepository>>,
     pub message_service: Option<Arc<dyn MessageService>>,
@@ -47,6 +49,7 @@ impl Default for Settings {
             cookie_secure: false,
             requests_per_minute: 1000,
             trusted_proxy_hops: 0,
+            email_link_policy: EmailLinkPolicy::DEFAULT,
             users: None,
             message_service: None,
         }
@@ -68,6 +71,7 @@ impl MessageService for StaticMessage {
 pub struct TestApp {
     router: Router,
     pub users: Arc<InMemoryUserRepository>,
+    pub mailer: Arc<RecordingMailer>,
 }
 
 impl TestApp {
@@ -77,6 +81,7 @@ impl TestApp {
 
     pub fn with(settings: Settings) -> Self {
         let users = Arc::new(InMemoryUserRepository::default());
+        let mailer = Arc::new(RecordingMailer::default());
         let hasher = Argon2Hasher::new(
             Pepper::parse(PEPPER).unwrap(),
             None,
@@ -93,10 +98,13 @@ impl TestApp {
                 .unwrap_or_else(|| Arc::clone(&users) as Arc<dyn UserRepository>),
             sessions: Arc::new(InMemorySessionRepository::default()),
             login_attempts: Arc::new(InMemoryLoginAttemptRepository::default()),
+            email_links: Arc::new(InMemoryEmailLinkRepository::default()),
             hasher: Arc::new(hasher),
+            mailer: Arc::clone(&mailer) as Arc<dyn rewardio_core::Mailer>,
             clock: Arc::new(SystemClock),
             session_policy: SessionPolicy::from_secs(1800, 43_200).unwrap(),
             lockout_policy: LockoutPolicy::DEFAULT,
+            email_link_policy: settings.email_link_policy,
         };
         let state = AppState {
             message_service: settings
@@ -113,7 +121,15 @@ impl TestApp {
         Self {
             router: App::router_from_state(state),
             users,
+            mailer,
         }
+    }
+
+    /// The token of the last email for `purpose` sent to `<login>@example.com`.
+    pub fn emailed_token(&self, login: &str, purpose: LinkPurpose) -> String {
+        self.mailer
+            .last_token(&format!("{login}@example.com"), purpose)
+            .unwrap_or_else(|| panic!("no {purpose:?} email for {login}"))
     }
 
     pub async fn send(&self, request: Request<Body>) -> TestResponse {

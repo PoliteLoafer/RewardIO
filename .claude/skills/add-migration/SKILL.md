@@ -61,5 +61,7 @@ run, and give the command so the user can run it.
   `crates/infra/tests/postgres_tests.rs`, which runs against a database when
   `REWARDIO_TEST_DATABASE_URL` is set.
 - `cargo build -p rewardio-api` (embeds the new files), then fmt, clippy and the workspace tests.
-- Add the migration to the "Current migrations" list in `README.md`.
+- Add the migration's name to the "Current migrations" list in `README.md`. What it changes
+  and what its down file loses go in the feature's docs (for auth, `docs/back/auth/data.md`),
+  not in the README.
 - Report the schema change, whether the down file loses data, and the check's result.

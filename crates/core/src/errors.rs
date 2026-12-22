@@ -1,3 +1,5 @@
+use crate::services::mailer::MailError;
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum RepositoryError {
     #[error("Infrastructure error: {0}")]
@@ -35,6 +37,12 @@ pub enum AuthError {
     AccountBlocked,
     #[error("Current password is incorrect")]
     WrongCurrentPassword,
+    /// An emailed link that is malformed, unknown, used, expired, or for an address the user no
+    /// longer has: the cases are not told apart.
+    #[error("Link is invalid or has expired")]
+    InvalidLink,
+    #[error("Email is already verified")]
+    EmailAlreadyVerified,
     #[error("Too many attempts, try again later")]
     TooManyAttempts { retry_after_secs: u64 },
     #[error("Server is busy, try again later")]
@@ -50,6 +58,15 @@ impl From<HashError> for AuthError {
         match error {
             HashError::Busy => Self::Busy,
             HashError::Failed(message) => Self::Internal(message),
+        }
+    }
+}
+
+impl From<MailError> for AuthError {
+    fn from(error: MailError) -> Self {
+        match error {
+            MailError::Busy => Self::Busy,
+            failed @ MailError::Failed(_) => Self::Internal(failed.to_string()),
         }
     }
 }

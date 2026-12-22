@@ -1,11 +1,13 @@
-//! In-memory repositories with the same contracts as the PostgreSQL ones, for tests. Data lives
-//! as long as the value. Compiled only with the `memory` feature.
+//! In-memory repositories with the same contracts as the PostgreSQL ones, and a mailer that
+//! keeps what it sends, for tests. Data lives as long as the value. Compiled only with the
+//! `memory` feature.
 
 use async_trait::async_trait;
 use rewardio_core::{
-    Account, Admission, LockoutPolicy, LoginAttemptRepository, LoginAttempts, NewUser,
-    PasswordHash, RepositoryError, Session, SessionRepository, SessionTokenHash, User, UserId,
-    UserRepository, UserStatus,
+    Account, Admission, EMAIL_LINK_WINDOW, EmailLink, EmailLinkPolicy, EmailLinkRepository,
+    LinkPurpose, LockoutPolicy, LoginAttemptRepository, LoginAttempts, MailError, Mailer, NewUser,
+    PasswordHash, RepositoryError, SecretToken, Session, SessionRepository, TokenHash, User,
+    UserId, UserRepository, UserStatus,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -70,6 +72,7 @@ impl UserRepository for InMemoryUserRepository {
             login: user.login,
             name: user.name,
             email: user.email,
+            email_verified: false,
             role: user.role,
             status: UserStatus::Active,
         };
@@ -82,6 +85,10 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, RepositoryError> {
         Ok(self.find(|a| a.user.id == id)?.map(|a| a.user))
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, RepositoryError> {
+        Ok(self.find(|a| a.user.email == email)?.map(|a| a.user))
     }
 
     async fn find_account_by_login(&self, login: &str) -> Result<Option<Account>, RepositoryError> {
@@ -107,11 +114,42 @@ impl UserRepository for InMemoryUserRepository {
             _ => Ok(false),
         }
     }
+
+    async fn set_password_hash(
+        &self,
+        id: UserId,
+        new: &PasswordHash,
+    ) -> Result<(), RepositoryError> {
+        let mut accounts = lock(&self.accounts)?;
+        if let Some(account) = accounts.iter_mut().find(|a| a.user.id == id) {
+            account.password_hash = new.clone();
+        }
+        Ok(())
+    }
+
+    async fn mark_email_verified(
+        &self,
+        id: UserId,
+        email: &str,
+        _at: OffsetDateTime,
+    ) -> Result<bool, RepositoryError> {
+        let mut accounts = lock(&self.accounts)?;
+        match accounts
+            .iter_mut()
+            .find(|a| a.user.id == id && a.user.email == email)
+        {
+            Some(account) => {
+                account.user.email_verified = true;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct InMemorySessionRepository {
-    sessions: Mutex<HashMap<SessionTokenHash, Session>>,
+    sessions: Mutex<HashMap<TokenHash, Session>>,
 }
 
 #[async_trait]
@@ -121,16 +159,13 @@ impl SessionRepository for InMemorySessionRepository {
         Ok(())
     }
 
-    async fn find(
-        &self,
-        token_hash: &SessionTokenHash,
-    ) -> Result<Option<Session>, RepositoryError> {
+    async fn find(&self, token_hash: &TokenHash) -> Result<Option<Session>, RepositoryError> {
         Ok(lock(&self.sessions)?.get(token_hash).cloned())
     }
 
     async fn touch(
         &self,
-        token_hash: &SessionTokenHash,
+        token_hash: &TokenHash,
         at: OffsetDateTime,
     ) -> Result<(), RepositoryError> {
         if let Some(session) = lock(&self.sessions)?.get_mut(token_hash) {
@@ -139,7 +174,7 @@ impl SessionRepository for InMemorySessionRepository {
         Ok(())
     }
 
-    async fn delete(&self, token_hash: &SessionTokenHash) -> Result<(), RepositoryError> {
+    async fn delete(&self, token_hash: &TokenHash) -> Result<(), RepositoryError> {
         lock(&self.sessions)?.remove(token_hash);
         Ok(())
     }
@@ -196,5 +231,137 @@ impl LoginAttemptRepository for InMemoryLoginAttemptRepository {
         let total = attempts.len();
         attempts.retain(|_, (_, updated_at)| *updated_at >= before);
         Ok(count(total - attempts.len()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryEmailLinkRepository {
+    links: Mutex<HashMap<TokenHash, EmailLink>>,
+}
+
+#[async_trait]
+impl EmailLinkRepository for InMemoryEmailLinkRepository {
+    async fn issue(
+        &self,
+        link: &EmailLink,
+        policy: &EmailLinkPolicy,
+    ) -> Result<Admission, RepositoryError> {
+        let mut links = lock(&self.links)?;
+        let sent: Vec<OffsetDateTime> = links
+            .values()
+            .filter(|l| l.user_id == link.user_id && l.purpose == link.purpose)
+            .filter(|l| l.created_at > link.created_at - EMAIL_LINK_WINDOW)
+            .map(|l| l.created_at)
+            .collect();
+        let admission = policy.admit(&sent, link.created_at);
+        if admission == Admission::Allowed {
+            links.insert(link.token_hash, link.clone());
+        }
+        Ok(admission)
+    }
+
+    async fn find(
+        &self,
+        token_hash: &TokenHash,
+        purpose: LinkPurpose,
+    ) -> Result<Option<EmailLink>, RepositoryError> {
+        let links = lock(&self.links)?;
+        Ok(links
+            .get(token_hash)
+            .filter(|link| link.purpose == purpose)
+            .cloned())
+    }
+
+    async fn take(
+        &self,
+        token_hash: &TokenHash,
+        purpose: LinkPurpose,
+    ) -> Result<Option<EmailLink>, RepositoryError> {
+        let mut links = lock(&self.links)?;
+        if links
+            .get(token_hash)
+            .is_some_and(|link| link.purpose == purpose)
+        {
+            Ok(links.remove(token_hash))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn delete_for_user(
+        &self,
+        user_id: UserId,
+        purpose: LinkPurpose,
+    ) -> Result<(), RepositoryError> {
+        lock(&self.links)?.retain(|_, l| l.user_id != user_id || l.purpose != purpose);
+        Ok(())
+    }
+
+    async fn delete_created_before(&self, before: OffsetDateTime) -> Result<u64, RepositoryError> {
+        let mut links = lock(&self.links)?;
+        let total = links.len();
+        links.retain(|_, l| l.created_at >= before);
+        Ok(count(total - links.len()))
+    }
+}
+
+/// An email the [`RecordingMailer`] was asked to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentLink {
+    pub to: String,
+    pub purpose: LinkPurpose,
+    /// The token in its text form, as the link carries it.
+    pub token: String,
+}
+
+/// Keeps the emails instead of sending them, so tests can follow the links.
+#[derive(Debug, Default)]
+pub struct RecordingMailer {
+    sent: Mutex<Vec<SentLink>>,
+}
+
+impl RecordingMailer {
+    /// Every email sent so far, oldest first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while sending, which fails the test anyway.
+    #[must_use]
+    pub fn sent(&self) -> Vec<SentLink> {
+        self.sent
+            .lock()
+            .expect("no test thread panicked while holding the mailer lock")
+            .clone()
+    }
+
+    /// The token of the last email for `purpose` sent to `to`.
+    #[must_use]
+    pub fn last_token(&self, to: &str, purpose: LinkPurpose) -> Option<String> {
+        self.sent()
+            .into_iter()
+            .rev()
+            .find(|sent| sent.to == to && sent.purpose == purpose)
+            .map(|sent| sent.token)
+    }
+}
+
+#[async_trait]
+impl Mailer for RecordingMailer {
+    async fn send_link(
+        &self,
+        to: &str,
+        purpose: LinkPurpose,
+        token: &SecretToken,
+    ) -> Result<(), MailError> {
+        let mut sent = self
+            .sent
+            .lock()
+            .map_err(|_poisoned| MailError::Failed("recording mailer is poisoned".to_string()))?;
+        sent.push(SentLink {
+            to: to.to_string(),
+            purpose,
+            token: token.encode(),
+        });
+        Ok(())
     }
 }

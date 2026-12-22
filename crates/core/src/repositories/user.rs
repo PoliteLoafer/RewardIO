@@ -3,6 +3,7 @@ use crate::domain::user::{Account, NewUser, User, UserId};
 use crate::errors::RepositoryError;
 use async_trait::async_trait;
 use std::fmt;
+use time::OffsetDateTime;
 
 #[async_trait]
 pub trait UserRepository: Send + Sync + fmt::Debug {
@@ -11,6 +12,9 @@ pub trait UserRepository: Send + Sync + fmt::Debug {
     async fn create(&self, user: NewUser) -> Result<User, RepositoryError>;
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, RepositoryError>;
+
+    /// Looks up a normalized email.
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, RepositoryError>;
 
     /// Looks up a normalized login.
     async fn find_account_by_login(&self, login: &str) -> Result<Option<Account>, RepositoryError>;
@@ -24,5 +28,22 @@ pub trait UserRepository: Send + Sync + fmt::Debug {
         id: UserId,
         current: &PasswordHash,
         new: &PasswordHash,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Sets the password hash whatever it was, for a reset: the user no longer knows the old
+    /// password.
+    async fn set_password_hash(
+        &self,
+        id: UserId,
+        new: &PasswordHash,
+    ) -> Result<(), RepositoryError>;
+
+    /// Marks the email as verified at `at`, only if the user's email is still `email`, and
+    /// returns whether the user has that email. An email verified before keeps its first time.
+    async fn mark_email_verified(
+        &self,
+        id: UserId,
+        email: &str,
+        at: OffsetDateTime,
     ) -> Result<bool, RepositoryError>;
 }

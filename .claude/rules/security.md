@@ -9,6 +9,8 @@ paths:
   - "crates/infra/src/password_hasher.rs"
   - "crates/infra/src/session_repository.rs"
   - "crates/infra/src/login_attempt_repository.rs"
+  - "crates/infra/src/email_link_repository.rs"
+  - "crates/infra/src/mailer.rs"
   - "**/Cargo.toml"
   - "Cargo.lock"
   - ".cargo/audit.toml"
@@ -24,13 +26,14 @@ pepper, no usable session tokens.
 
 ## Sensitive data
 
-Sensitive: passwords, password hashes, session tokens and cookie values, the password peppers,
-and `postgres_url` (it contains the database password).
+Sensitive: passwords, password hashes, session tokens and cookie values, the tokens in emailed
+links, the password peppers, `postgres_url` and `smtp_url` (they contain passwords).
 
 - Never put them in logs, error messages, panic messages or responses.
 - Types that hold one implement `Debug` by hand and print `<redacted>` (`Password`,
-  `PasswordHash`, `SessionToken`, `Pepper`, `Config`), with a test that the value does not appear
-  in the output. A request DTO holds passwords as `Password`, so it can derive `Debug`.
+  `PasswordHash`, `SecretToken`, `Pepper`, `Config`, `MailSettings`), with a test that the value
+  does not appear in the output. A request DTO holds passwords as `Password`, so it can derive
+  `Debug`; one with a link token (`VerifyEmailRequest`, `ResetPasswordRequest`) writes it by hand.
 - Security events are logged with the target `audit` and a `user_id`. Do not log the login of a
   failed sign-in: people type their password into the login field.
 - `.env` holds real values and is blocked in `.claude/settings.json`; `.env.example` is the
@@ -62,9 +65,11 @@ and `postgres_url` (it contains the database password).
   doubling up to 15 min. An attempt is counted before the password is checked, atomically in the
   database, so parallel requests cannot get past the limit. Unknown logins are counted too. The
   cost is that anyone can keep a known login locked; the per-IP limit slows that down.
-- Per IP, 20 requests a minute to the routes that check a password (sign-up, sign-in, password
-  change). The counter is in memory, per instance. `ClientIp` reads `X-Forwarded-For` only for
-  `TRUSTED_PROXY_HOPS` proxies, since anyone can send the header; IPv6 counts per /64.
+- Per IP, 20 requests a minute to the routes that check or set a password, create an account,
+  or send or use an emailed link (sign-up, sign-in, password change, new verification email,
+  email verification, forgot password, password reset). The counter is in memory, per
+  instance. `ClientIp` reads `X-Forwarded-For` only for `TRUSTED_PROXY_HOPS` proxies, since
+  anyone can send the header; IPv6 counts per /64.
 
 ## Sessions
 
@@ -78,6 +83,23 @@ and `postgres_url` (it contains the database password).
 - Sign-in ends the session the request came with (fixation). A password change ends every
   session of the user and issues a new one. Logout deletes the session row.
 - Protected handlers take the `AuthUser` extractor; they never read the cookie themselves.
+
+## Emailed links
+
+- A link carries a `SecretToken`; `email_links` stores only its SHA-256, the purpose, and the
+  address it went to. A link works once (`take` is `DELETE … RETURNING`), expires (24 h to
+  verify, 1 h to reset) and is refused if the user's address has changed since.
+- `EmailLinkPolicy::DEFAULT` limits emails per user and purpose (one a minute, five a day),
+  checked atomically with the insert, whatever addresses the requests come from.
+- Forgot password answers 202 whatever happened (unknown address, blocked account, limit
+  reached, mail failure); only a malformed address is a 400. Keep it that way.
+- A reset checks the link before hashing and uses it up only after, ends every session, starts
+  none, verifies the email and clears the lockout. A password change deletes the reset links.
+- Links point to `PUBLIC_URL` from the settings, never to the request's `Host`. The token goes
+  in the URL fragment (`#token=`), which browsers do not send to servers.
+- Mail goes out from a background queue; a request never waits for the mail server, and a
+  failed delivery is logged without the token. Plain `smtp://` is for a local catcher such as
+  Mailpit only; production uses `smtps://` or `?tls=required`.
 
 ## Requests
 

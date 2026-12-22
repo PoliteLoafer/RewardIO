@@ -6,11 +6,12 @@ use rewardio_core::{
 };
 use sqlx::PgPool;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
-/// `id, login, name, email, role, status`, in that order.
-type UserRow = (i32, String, String, String, String, String);
+/// `id, login, name, email, email_verified_at IS NOT NULL, role, status`, in that order.
+type UserRow = (i32, String, String, String, bool, String, String);
 /// A [`UserRow`] followed by `password_hash`.
-type AccountRow = (i32, String, String, String, String, String, String);
+type AccountRow = (i32, String, String, String, bool, String, String, String);
 
 #[derive(Debug)]
 pub struct PostgresUserRepository {
@@ -32,7 +33,7 @@ impl UserRepository for PostgresUserRepository {
         let row: UserRow = sqlx::query_as(
             "INSERT INTO users (login, name, email, role, status, password_hash)
              VALUES ($1, $2, $3, $4, 'active', $5)
-             RETURNING id, login, name, email, role, status",
+             RETURNING id, login, name, email, email_verified_at IS NOT NULL, role, status",
         )
         .bind(&user.login)
         .bind(&user.name)
@@ -47,19 +48,35 @@ impl UserRepository for PostgresUserRepository {
     }
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, RepositoryError> {
-        let row: Option<UserRow> =
-            sqlx::query_as("SELECT id, login, name, email, role, status FROM users WHERE id = $1")
-                .bind(id.0)
-                .fetch_optional(self.pool.as_ref())
-                .await
-                .map_err(map_sqlx_error)?;
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, login, name, email, email_verified_at IS NOT NULL, role, status
+             FROM users WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(map_sqlx_error)?;
+
+        row.map(user_from_row).transpose()
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, RepositoryError> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, login, name, email, email_verified_at IS NOT NULL, role, status
+             FROM users WHERE email = $1",
+        )
+        .bind(email)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(map_sqlx_error)?;
 
         row.map(user_from_row).transpose()
     }
 
     async fn find_account_by_login(&self, login: &str) -> Result<Option<Account>, RepositoryError> {
         let row: Option<AccountRow> = sqlx::query_as(
-            "SELECT id, login, name, email, role, status, password_hash
+            "SELECT id, login, name, email, email_verified_at IS NOT NULL, role, status,
+                    password_hash
              FROM users WHERE login = $1",
         )
         .bind(login)
@@ -72,7 +89,8 @@ impl UserRepository for PostgresUserRepository {
 
     async fn find_account_by_id(&self, id: UserId) -> Result<Option<Account>, RepositoryError> {
         let row: Option<AccountRow> = sqlx::query_as(
-            "SELECT id, login, name, email, role, status, password_hash
+            "SELECT id, login, name, email, email_verified_at IS NOT NULL, role, status,
+                    password_hash
              FROM users WHERE id = $1",
         )
         .bind(id.0)
@@ -100,23 +118,58 @@ impl UserRepository for PostgresUserRepository {
 
         Ok(result.rows_affected() == 1)
     }
+
+    async fn set_password_hash(
+        &self,
+        id: UserId,
+        new: &PasswordHash,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(id.0)
+            .bind(new.as_str())
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    async fn mark_email_verified(
+        &self,
+        id: UserId,
+        email: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, RepositoryError> {
+        let result = sqlx::query(
+            "UPDATE users SET email_verified_at = COALESCE(email_verified_at, $3)
+             WHERE id = $1 AND email = $2",
+        )
+        .bind(id.0)
+        .bind(email)
+        .bind(at)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
-fn user_from_row((id, login, name, email, role, status): UserRow) -> Result<User, RepositoryError> {
+fn user_from_row(row: UserRow) -> Result<User, RepositoryError> {
+    let (id, login, name, email, email_verified, role, status) = row;
     Ok(User {
         id: UserId(id),
         login,
         name,
         email,
+        email_verified,
         role: role_from_db(&role)?,
         status: status_from_db(&status)?,
     })
 }
 
 fn account_from_row(row: AccountRow) -> Result<Account, RepositoryError> {
-    let (id, login, name, email, role, status, password_hash) = row;
+    let (id, login, name, email, email_verified, role, status, password_hash) = row;
     Ok(Account {
-        user: user_from_row((id, login, name, email, role, status))?,
+        user: user_from_row((id, login, name, email, email_verified, role, status))?,
         password_hash: PasswordHash::new(password_hash),
     })
 }

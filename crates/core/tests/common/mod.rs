@@ -1,4 +1,5 @@
-//! In-memory doubles of the auth repositories, a predictable hasher and a clock tests can move.
+//! In-memory doubles of the auth repositories, a predictable hasher, a mailer that keeps what it
+//! sends, and a clock tests can move.
 
 #![expect(
     clippy::unwrap_used,
@@ -7,10 +8,11 @@
 
 use async_trait::async_trait;
 use rewardio_core::{
-    Account, Admission, AuthServiceImpl, Clock, HashError, LockoutPolicy, LoginAttemptRepository,
-    LoginAttempts, NewUser, Password, PasswordHash, PasswordHasher, RepositoryError, Session,
-    SessionPolicy, SessionRepository, SessionTokenHash, SignUp, User, UserId, UserRepository,
-    UserRole, UserStatus, Verification,
+    Account, Admission, AuthServiceImpl, Clock, EmailLink, EmailLinkPolicy, EmailLinkRepository,
+    HashError, LinkPurpose, LockoutPolicy, LoginAttemptRepository, LoginAttempts, MailError,
+    Mailer, NewUser, Password, PasswordHash, PasswordHasher, RepositoryError, SecretToken, Session,
+    SessionPolicy, SessionRepository, SignUp, TokenHash, User, UserId, UserRepository, UserRole,
+    UserStatus, Verification,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,6 +36,7 @@ impl MemoryUsers {
                 login: login.to_string(),
                 name: "Test User".to_string(),
                 email: format!("{login}@example.com"),
+                email_verified: false,
                 role: UserRole::User,
                 status: UserStatus::Active,
             },
@@ -46,6 +49,16 @@ impl MemoryUsers {
         let mut accounts = self.accounts.lock().unwrap();
         let account = accounts.iter_mut().find(|a| a.user.id == id).unwrap();
         account.user.status = status;
+    }
+
+    pub fn set_email(&self, id: UserId, email: &str) {
+        let mut accounts = self.accounts.lock().unwrap();
+        let account = accounts.iter_mut().find(|a| a.user.id == id).unwrap();
+        account.user.email = email.to_string();
+    }
+
+    pub fn user(&self, id: UserId) -> User {
+        self.find(|a| a.user.id == id).unwrap().user
     }
 
     pub fn hash_of(&self, id: UserId) -> String {
@@ -86,6 +99,10 @@ impl UserRepository for MemoryUsers {
         Ok(self.find(|a| a.user.id == id).map(|a| a.user))
     }
 
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, RepositoryError> {
+        Ok(self.find(|a| a.user.email == email).map(|a| a.user))
+    }
+
     async fn find_account_by_login(&self, login: &str) -> Result<Option<Account>, RepositoryError> {
         Ok(self.find(|a| a.user.login == login))
     }
@@ -110,11 +127,36 @@ impl UserRepository for MemoryUsers {
             _ => Ok(false),
         }
     }
+
+    async fn set_password_hash(
+        &self,
+        id: UserId,
+        new: &PasswordHash,
+    ) -> Result<(), RepositoryError> {
+        let mut accounts = self.accounts.lock().unwrap();
+        if let Some(account) = accounts.iter_mut().find(|a| a.user.id == id) {
+            account.password_hash = new.clone();
+        }
+        Ok(())
+    }
+
+    async fn mark_email_verified(
+        &self,
+        id: UserId,
+        email: &str,
+        _at: OffsetDateTime,
+    ) -> Result<bool, RepositoryError> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let account = accounts
+            .iter_mut()
+            .find(|a| a.user.id == id && a.user.email == email);
+        Ok(account.map(|a| a.user.email_verified = true).is_some())
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MemorySessions {
-    sessions: Mutex<HashMap<SessionTokenHash, Session>>,
+    sessions: Mutex<HashMap<TokenHash, Session>>,
 }
 
 impl MemorySessions {
@@ -123,7 +165,7 @@ impl MemorySessions {
         sessions.values().filter(|s| s.user_id == user_id).count()
     }
 
-    pub fn get(&self, token_hash: &SessionTokenHash) -> Option<Session> {
+    pub fn get(&self, token_hash: &TokenHash) -> Option<Session> {
         self.sessions.lock().unwrap().get(token_hash).cloned()
     }
 }
@@ -136,16 +178,13 @@ impl SessionRepository for MemorySessions {
         Ok(())
     }
 
-    async fn find(
-        &self,
-        token_hash: &SessionTokenHash,
-    ) -> Result<Option<Session>, RepositoryError> {
+    async fn find(&self, token_hash: &TokenHash) -> Result<Option<Session>, RepositoryError> {
         Ok(self.get(token_hash))
     }
 
     async fn touch(
         &self,
-        token_hash: &SessionTokenHash,
+        token_hash: &TokenHash,
         at: OffsetDateTime,
     ) -> Result<(), RepositoryError> {
         if let Some(session) = self.sessions.lock().unwrap().get_mut(token_hash) {
@@ -154,7 +193,7 @@ impl SessionRepository for MemorySessions {
         Ok(())
     }
 
-    async fn delete(&self, token_hash: &SessionTokenHash) -> Result<(), RepositoryError> {
+    async fn delete(&self, token_hash: &TokenHash) -> Result<(), RepositoryError> {
         self.sessions.lock().unwrap().remove(token_hash);
         Ok(())
     }
@@ -221,6 +260,124 @@ impl LoginAttemptRepository for MemoryAttempts {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct MemoryLinks {
+    links: Mutex<HashMap<TokenHash, EmailLink>>,
+}
+
+impl MemoryLinks {
+    pub fn count(&self) -> usize {
+        self.links.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl EmailLinkRepository for MemoryLinks {
+    async fn issue(
+        &self,
+        link: &EmailLink,
+        policy: &EmailLinkPolicy,
+    ) -> Result<Admission, RepositoryError> {
+        let mut links = self.links.lock().unwrap();
+        let sent: Vec<OffsetDateTime> = links
+            .values()
+            .filter(|l| l.user_id == link.user_id && l.purpose == link.purpose)
+            .map(|l| l.created_at)
+            .collect();
+        let admission = policy.admit(&sent, link.created_at);
+        if admission == Admission::Allowed {
+            links.insert(link.token_hash, link.clone());
+        }
+        Ok(admission)
+    }
+
+    async fn find(
+        &self,
+        token_hash: &TokenHash,
+        purpose: LinkPurpose,
+    ) -> Result<Option<EmailLink>, RepositoryError> {
+        let links = self.links.lock().unwrap();
+        Ok(links
+            .get(token_hash)
+            .filter(|l| l.purpose == purpose)
+            .cloned())
+    }
+
+    async fn take(
+        &self,
+        token_hash: &TokenHash,
+        purpose: LinkPurpose,
+    ) -> Result<Option<EmailLink>, RepositoryError> {
+        let mut links = self.links.lock().unwrap();
+        if links.get(token_hash).is_some_and(|l| l.purpose == purpose) {
+            Ok(links.remove(token_hash))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn delete_for_user(
+        &self,
+        user_id: UserId,
+        purpose: LinkPurpose,
+    ) -> Result<(), RepositoryError> {
+        let mut links = self.links.lock().unwrap();
+        links.retain(|_, l| l.user_id != user_id || l.purpose != purpose);
+        Ok(())
+    }
+
+    async fn delete_created_before(&self, before: OffsetDateTime) -> Result<u64, RepositoryError> {
+        let mut links = self.links.lock().unwrap();
+        let count = links.len();
+        links.retain(|_, l| l.created_at >= before);
+        Ok(u64::try_from(count - links.len()).unwrap())
+    }
+}
+
+/// Keeps every email as `(to, purpose, token)`; with `failing` set, refuses to send.
+#[derive(Debug, Default)]
+pub struct FakeMailer {
+    sent: Mutex<Vec<(String, LinkPurpose, String)>>,
+    pub failing: AtomicBool,
+}
+
+impl FakeMailer {
+    pub fn count(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+
+    /// The token of the last email for `purpose`, and who it went to.
+    pub fn last(&self, purpose: LinkPurpose) -> Option<(String, String)> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .rev()
+            .find(|(_, p, _)| *p == purpose)
+            .map(|(to, _, token)| (to.clone(), token.clone()))
+    }
+
+    /// The token of the last email for `purpose`.
+    pub fn last_token(&self, purpose: LinkPurpose) -> String {
+        self.last(purpose).unwrap().1
+    }
+}
+
+#[async_trait]
+impl Mailer for FakeMailer {
+    async fn send_link(
+        &self,
+        to: &str,
+        purpose: LinkPurpose,
+        token: &SecretToken,
+    ) -> Result<(), MailError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(MailError::Failed("mail server unreachable".to_string()));
+        }
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((to.to_string(), purpose, token.encode()));
+        Ok(())
+    }
+}
+
 /// Hashes are `fake:<password>`; `outdated:<password>` stands for a hash made with an old pepper
 /// or cost.
 #[derive(Debug, Default)]
@@ -281,7 +438,9 @@ pub struct Fixture {
     pub users: Arc<MemoryUsers>,
     pub sessions: Arc<MemorySessions>,
     pub attempts: Arc<MemoryAttempts>,
+    pub links: Arc<MemoryLinks>,
     pub hasher: Arc<FakeHasher>,
+    pub mailer: Arc<FakeMailer>,
     pub clock: Arc<ManualClock>,
 }
 
@@ -290,7 +449,9 @@ pub fn fixture() -> Fixture {
     let users = Arc::new(MemoryUsers::default());
     let sessions = Arc::new(MemorySessions::default());
     let attempts = Arc::new(MemoryAttempts::default());
+    let links = Arc::new(MemoryLinks::default());
     let hasher = Arc::new(FakeHasher::default());
+    let mailer = Arc::new(FakeMailer::default());
     let clock = Arc::new(ManualClock(Mutex::new(
         OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
     )));
@@ -298,17 +459,22 @@ pub fn fixture() -> Fixture {
         users: Arc::clone(&users) as Arc<dyn UserRepository>,
         sessions: Arc::clone(&sessions) as Arc<dyn SessionRepository>,
         login_attempts: Arc::clone(&attempts) as Arc<dyn LoginAttemptRepository>,
+        email_links: Arc::clone(&links) as Arc<dyn EmailLinkRepository>,
         hasher: Arc::clone(&hasher) as Arc<dyn PasswordHasher>,
+        mailer: Arc::clone(&mailer) as Arc<dyn Mailer>,
         clock: Arc::clone(&clock) as Arc<dyn Clock>,
         session_policy: SessionPolicy::from_secs(600, 3600).unwrap(),
         lockout_policy: LockoutPolicy::DEFAULT,
+        email_link_policy: EmailLinkPolicy::DEFAULT,
     };
     Fixture {
         service,
         users,
         sessions,
         attempts,
+        links,
         hasher,
+        mailer,
         clock,
     }
 }

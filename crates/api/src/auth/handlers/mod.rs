@@ -1,4 +1,7 @@
-use crate::auth::dtos::{ChangePasswordRequest, SigninRequest, SignupRequest, UserResponse};
+use crate::auth::dtos::{
+    ChangePasswordRequest, ForgotPasswordRequest, ResetPasswordRequest, SigninRequest,
+    SignupRequest, UserResponse, VerifyEmailRequest,
+};
 use crate::auth::extract::AuthUser;
 use crate::error::{error_response, with_retry_after};
 use crate::state::AppState;
@@ -13,7 +16,7 @@ use rewardio_core::AuthError;
 /// How long a client should wait when password hashing is at capacity.
 const BUSY_RETRY_AFTER_SECS: u64 = 5;
 
-/// Creates an account. It does not sign the user in.
+/// Creates an account and emails a verification link. It does not sign the user in.
 pub async fn signup(State(state): State<AppState>, Json(request): Json<SignupRequest>) -> Response {
     match state.auth_service.sign_up(request.into()).await {
         Ok(user) => (StatusCode::CREATED, Json(UserResponse::from(user))).into_response(),
@@ -95,12 +98,70 @@ pub async fn change_password(
     }
 }
 
+/// Marks the email of the link's user as verified. No session is needed: the link may be opened
+/// on another device.
+pub async fn verify_email(
+    State(state): State<AppState>,
+    Json(request): Json<VerifyEmailRequest>,
+) -> Response {
+    match state.auth_service.verify_email(&request.token).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => map_auth_error(&error),
+    }
+}
+
+/// Emails the caller a new verification link.
+pub async fn send_verification_email(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Response {
+    match state.auth_service.send_verification_email(&user).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => map_auth_error(&error),
+    }
+}
+
+/// Emails a reset link if an account has the address. The answer does not say whether one does.
+pub async fn forgot_password(
+    State(state): State<AppState>,
+    Json(request): Json<ForgotPasswordRequest>,
+) -> Response {
+    match state
+        .auth_service
+        .request_password_reset(&request.email)
+        .await
+    {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => map_auth_error(&error),
+    }
+}
+
+/// Sets a new password with a reset link. Every session of the user ends, and no new one starts:
+/// the user signs in with the new password.
+pub async fn reset_password(
+    State(state): State<AppState>,
+    Json(request): Json<ResetPasswordRequest>,
+) -> Response {
+    match state
+        .auth_service
+        .reset_password(&request.token, &request.new_password)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => map_auth_error(&error),
+    }
+}
+
 /// The HTTP answer to each [`AuthError`].
 pub fn map_auth_error(error: &AuthError) -> Response {
     let message = error.to_string();
     match error {
-        AuthError::InvalidInput(_) => error_response(StatusCode::BAD_REQUEST, &message),
-        AuthError::AlreadyExists => error_response(StatusCode::CONFLICT, &message),
+        AuthError::InvalidInput(_) | AuthError::InvalidLink => {
+            error_response(StatusCode::BAD_REQUEST, &message)
+        }
+        AuthError::AlreadyExists | AuthError::EmailAlreadyVerified => {
+            error_response(StatusCode::CONFLICT, &message)
+        }
         AuthError::InvalidCredentials => error_response(StatusCode::UNAUTHORIZED, &message),
         AuthError::AccountBlocked | AuthError::WrongCurrentPassword => {
             error_response(StatusCode::FORBIDDEN, &message)

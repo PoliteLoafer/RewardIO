@@ -9,7 +9,8 @@ pub struct AppState {
     pub message_service: Arc<dyn MessageService>,
     pub auth_service: Arc<dyn AuthService>,
     pub session_cookie: SessionCookie,
-    /// Limits the requests that check a password or create an account, per client address.
+    /// Limits the requests that check a password, create an account, send an email or use an
+    /// emailed link, per client address.
     pub password_rate_limit: Arc<RateLimiter>,
     pub client_ip: ClientIp,
 }

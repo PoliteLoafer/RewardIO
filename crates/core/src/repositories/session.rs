@@ -1,4 +1,5 @@
-use crate::domain::session::{Session, SessionTokenHash};
+use crate::domain::session::Session;
+use crate::domain::token::TokenHash;
 use crate::domain::user::UserId;
 use crate::errors::RepositoryError;
 use async_trait::async_trait;
@@ -9,17 +10,16 @@ use time::OffsetDateTime;
 pub trait SessionRepository: Send + Sync + fmt::Debug {
     async fn create(&self, session: &Session) -> Result<(), RepositoryError>;
 
-    async fn find(&self, token_hash: &SessionTokenHash)
-    -> Result<Option<Session>, RepositoryError>;
+    async fn find(&self, token_hash: &TokenHash) -> Result<Option<Session>, RepositoryError>;
 
     /// Sets `last_seen_at`.
     async fn touch(
         &self,
-        token_hash: &SessionTokenHash,
+        token_hash: &TokenHash,
         at: OffsetDateTime,
     ) -> Result<(), RepositoryError>;
 
-    async fn delete(&self, token_hash: &SessionTokenHash) -> Result<(), RepositoryError>;
+    async fn delete(&self, token_hash: &TokenHash) -> Result<(), RepositoryError>;
 
     async fn delete_for_user(&self, user_id: UserId) -> Result<(), RepositoryError>;
 

@@ -1,71 +1,13 @@
+use crate::domain::token::TokenHash;
 use crate::domain::user::UserId;
-use base64ct::{Base64UrlUnpadded, Encoding};
-use sha2::{Digest, Sha256};
-use std::fmt;
 use time::{Duration, OffsetDateTime};
-use zeroize::Zeroizing;
-
-/// Random bytes in a session token: 256 bits, far above OWASP's 64-bit minimum for session IDs.
-const TOKEN_BYTES: usize = 32;
 
 /// `last_seen_at` is written at most once per interval, so most requests only read the session.
 const TOUCH_INTERVAL: Duration = Duration::minutes(1);
 
-/// The secret a browser holds in its session cookie.
-///
-/// The server stores only its [`SessionTokenHash`], so a leaked sessions table cannot be used to
-/// sign in. The bytes are wiped when the token is dropped, and `Debug` never shows them.
-pub struct SessionToken(Zeroizing<[u8; TOKEN_BYTES]>);
-
-impl SessionToken {
-    /// Draws a new token from the operating system's random number generator.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operating system's random number generator fails.
-    pub fn generate() -> Result<Self, getrandom::Error> {
-        let mut bytes = Zeroizing::new([0_u8; TOKEN_BYTES]);
-        getrandom::fill(bytes.as_mut_slice())?;
-        Ok(Self(bytes))
-    }
-
-    /// Reads a token in its cookie form. Anything but 32 bytes of unpadded base64url is `None`.
-    #[must_use]
-    pub fn parse(encoded: &str) -> Option<Self> {
-        let mut bytes = Zeroizing::new([0_u8; TOKEN_BYTES]);
-        let decoded_len = Base64UrlUnpadded::decode(encoded, bytes.as_mut_slice())
-            .ok()?
-            .len();
-        (decoded_len == TOKEN_BYTES).then_some(Self(bytes))
-    }
-
-    /// The cookie form: 43 characters of unpadded base64url.
-    #[must_use]
-    pub fn encode(&self) -> String {
-        Base64UrlUnpadded::encode_string(self.0.as_slice())
-    }
-
-    #[must_use]
-    pub fn hash(&self) -> SessionTokenHash {
-        SessionTokenHash(Sha256::digest(self.0.as_slice()).into())
-    }
-}
-
-// Written by hand: the token is a bearer secret (M-PUBLIC-DEBUG).
-impl fmt::Debug for SessionToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SessionToken(<redacted>)")
-    }
-}
-
-/// SHA-256 of a session token: the key under which the session is stored. A plain hash is enough
-/// because the token is random, not chosen by a person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SessionTokenHash(pub [u8; 32]);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
-    pub token_hash: SessionTokenHash,
+    pub token_hash: TokenHash,
     pub user_id: UserId,
     pub created_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
@@ -128,12 +70,7 @@ impl SessionPolicy {
     }
 
     #[must_use]
-    pub fn start(
-        &self,
-        token_hash: SessionTokenHash,
-        user_id: UserId,
-        now: OffsetDateTime,
-    ) -> Session {
+    pub fn start(&self, token_hash: TokenHash, user_id: UserId, now: OffsetDateTime) -> Session {
         Session {
             token_hash,
             user_id,
@@ -154,56 +91,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_round_trips_through_its_cookie_form() {
-        let token = SessionToken::generate().unwrap();
-        let encoded = token.encode();
-
-        assert_eq!(encoded.len(), 43);
-        let parsed = SessionToken::parse(&encoded).unwrap();
-        assert_eq!(parsed.hash(), token.hash());
-    }
-
-    #[test]
-    fn two_tokens_differ() {
-        let first = SessionToken::generate().unwrap();
-        let second = SessionToken::generate().unwrap();
-
-        assert_ne!(first.hash(), second.hash());
-    }
-
-    #[test]
-    fn malformed_tokens_are_rejected() {
-        let too_short = Base64UrlUnpadded::encode_string(&[7_u8; 31]);
-        let too_long = Base64UrlUnpadded::encode_string(&[7_u8; 33]);
-
-        for input in ["", "not base64!", too_short.as_str(), too_long.as_str()] {
-            assert!(SessionToken::parse(input).is_none(), "{input}");
-        }
-    }
-
-    #[test]
-    fn hash_is_sha256_of_the_token_bytes() {
-        let token = SessionToken::parse(&Base64UrlUnpadded::encode_string(&[0_u8; 32])).unwrap();
-
-        // SHA-256 of 32 zero bytes.
-        assert_eq!(
-            token.hash().0[..4],
-            [0x66, 0x68, 0x7a, 0xad],
-            "{:?}",
-            token.hash()
-        );
-    }
-
-    #[test]
-    fn debug_hides_the_token() {
-        let token = SessionToken::generate().unwrap();
-
-        let debug = format!("{token:?}");
-
-        assert!(!debug.contains(&token.encode()), "leaked: {debug}");
-    }
-
-    #[test]
     fn policy_rejects_bad_timeouts() {
         SessionPolicy::from_secs(0, 60).unwrap_err();
         SessionPolicy::from_secs(120, 60).unwrap_err();
@@ -215,7 +102,7 @@ mod tests {
     fn session_ends_at_idle_or_absolute_timeout() {
         let policy = SessionPolicy::from_secs(600, 3600).unwrap();
         let start = OffsetDateTime::UNIX_EPOCH;
-        let mut session = policy.start(SessionTokenHash([1; 32]), UserId(1), start);
+        let mut session = policy.start(TokenHash([1; 32]), UserId(1), start);
 
         assert!(policy.is_live(&session, start + Duration::seconds(599)));
         assert!(!policy.is_live(&session, start + Duration::seconds(600)));
@@ -230,7 +117,7 @@ mod tests {
     fn last_seen_is_written_once_a_minute() {
         let policy = SessionPolicy::from_secs(600, 3600).unwrap();
         let start = OffsetDateTime::UNIX_EPOCH;
-        let session = policy.start(SessionTokenHash([1; 32]), UserId(1), start);
+        let session = policy.start(TokenHash([1; 32]), UserId(1), start);
 
         assert!(!session.needs_touch(start + Duration::seconds(59)));
         assert!(session.needs_touch(start + Duration::seconds(60)));

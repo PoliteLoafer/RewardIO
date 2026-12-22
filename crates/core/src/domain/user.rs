@@ -31,6 +31,8 @@ pub struct User {
     pub login: String,
     pub name: String,
     pub email: String,
+    /// Whether the user followed a link sent to `email`.
+    pub email_verified: bool,
     pub role: UserRole,
     pub status: UserStatus,
 }
@@ -42,8 +44,8 @@ pub struct Account {
     pub password_hash: PasswordHash,
 }
 
-/// A user to store, active from the start. The login and email are already normalized and
-/// validated.
+/// A user to store, active and with the email not yet verified. The login and email are
+/// already normalized and validated.
 #[derive(Clone, Debug)]
 pub struct NewUser {
     pub login: String,

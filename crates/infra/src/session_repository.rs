@@ -1,6 +1,6 @@
 use crate::errors::map_sqlx_error;
 use async_trait::async_trait;
-use rewardio_core::{RepositoryError, Session, SessionRepository, SessionTokenHash, UserId};
+use rewardio_core::{RepositoryError, Session, SessionRepository, TokenHash, UserId};
 use sqlx::PgPool;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -35,10 +35,7 @@ impl SessionRepository for PostgresSessionRepository {
         Ok(())
     }
 
-    async fn find(
-        &self,
-        token_hash: &SessionTokenHash,
-    ) -> Result<Option<Session>, RepositoryError> {
+    async fn find(&self, token_hash: &TokenHash) -> Result<Option<Session>, RepositoryError> {
         let row: Option<(i32, OffsetDateTime, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
             "SELECT user_id, created_at, last_seen_at, expires_at
              FROM sessions WHERE token_hash = $1",
@@ -61,7 +58,7 @@ impl SessionRepository for PostgresSessionRepository {
 
     async fn touch(
         &self,
-        token_hash: &SessionTokenHash,
+        token_hash: &TokenHash,
         at: OffsetDateTime,
     ) -> Result<(), RepositoryError> {
         sqlx::query("UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1")
@@ -73,7 +70,7 @@ impl SessionRepository for PostgresSessionRepository {
         Ok(())
     }
 
-    async fn delete(&self, token_hash: &SessionTokenHash) -> Result<(), RepositoryError> {
+    async fn delete(&self, token_hash: &TokenHash) -> Result<(), RepositoryError> {
         sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
             .bind(token_hash.0.as_slice())
             .execute(self.pool.as_ref())

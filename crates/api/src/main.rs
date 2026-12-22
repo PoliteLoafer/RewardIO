@@ -4,12 +4,13 @@ use rewardio_api::security::client_ip::ClientIp;
 use rewardio_api::security::rate_limit::{PASSWORD_REQUESTS_PER_MINUTE, RateLimiter};
 use rewardio_api::{App, AppState, Config};
 use rewardio_core::{
-    AuthService, AuthServiceImpl, LockoutPolicy, LoginAttemptRepository, MessageService,
-    PasswordHasher, SessionRepository, SystemClock, UserRepository,
+    AuthService, AuthServiceImpl, EmailLinkPolicy, EmailLinkRepository, LockoutPolicy,
+    LoginAttemptRepository, Mailer, MessageService, PasswordHasher, SessionRepository, SystemClock,
+    UserRepository,
 };
 use rewardio_infra::{
-    Argon2Hasher, DbMessageService, HashCost, PostgresHelloRepository,
-    PostgresLoginAttemptRepository, PostgresSessionRepository, PostgresUserRepository,
+    Argon2Hasher, DbMessageService, HashCost, PostgresEmailLinkRepository, PostgresHelloRepository,
+    PostgresLoginAttemptRepository, PostgresSessionRepository, PostgresUserRepository, SmtpMailer,
 };
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -20,7 +21,7 @@ use tracing::{error, info, warn};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-/// Expired sessions and stale sign-in attempts are deleted this often.
+/// Expired sessions, stale sign-in attempts and old email links are deleted this often.
 const PURGE_INTERVAL: Duration = Duration::from_mins(10);
 
 async fn connect_postgres_with_retry(config: &Config) -> Result<PgPool, sqlx::Error> {
@@ -85,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Settings are checked before anything starts: a missing pepper stops the server here.
     let (pepper, previous_pepper) = config.peppers()?;
     let session_policy = config.session_policy()?;
+    let mailer = SmtpMailer::start(&config.mail_settings())?;
 
     let pool = Arc::new(init_db(&config).await?);
 
@@ -111,10 +113,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             as Arc<dyn SessionRepository>,
         login_attempts: Arc::new(PostgresLoginAttemptRepository::new(Arc::clone(&pool)))
             as Arc<dyn LoginAttemptRepository>,
+        email_links: Arc::new(PostgresEmailLinkRepository::new(Arc::clone(&pool)))
+            as Arc<dyn EmailLinkRepository>,
         hasher: Arc::new(hasher) as Arc<dyn PasswordHasher>,
+        mailer: Arc::new(mailer) as Arc<dyn Mailer>,
         clock: Arc::new(SystemClock),
         session_policy,
         lockout_policy: LockoutPolicy::DEFAULT,
+        email_link_policy: EmailLinkPolicy::DEFAULT,
     }) as Arc<dyn AuthService>;
 
     tokio::spawn(purge_periodically(Arc::clone(&auth_service)));

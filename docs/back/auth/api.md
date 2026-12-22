@@ -1,7 +1,8 @@
 # Auth API for the frontend
 
-Everything the React app needs to sign users up, sign them in, keep track of the session and
-sign them out. How the backend does it inside is in [behavior.md](behavior.md).
+Everything the React app needs to sign users up, sign them in, keep track of the session, sign
+them out, verify their email and reset a forgotten password. How the backend does it inside is
+in [behavior.md](behavior.md).
 
 ## Basics
 
@@ -40,6 +41,13 @@ HTTP).
 | `POST` | `/api/logout` | optional | none | `204`, clears the cookie |
 | `POST` | `/api/logout-all` | required | none | `204`, clears the cookie |
 | `PUT` | `/api/me/password` | required | `ChangePasswordRequest` | `204`, sets a new cookie |
+| `POST` | `/api/me/verification-email` | required | none | `204` |
+| `POST` | `/api/email/verify` | no | `VerifyEmailRequest` | `204` |
+| `POST` | `/api/password/forgot` | no | `ForgotPasswordRequest` | `202`, always |
+| `POST` | `/api/password/reset` | no | `ResetPasswordRequest` | `204`, no cookie |
+
+The frontend also needs two pages that the emailed links open; see
+[Pages for the emailed links](#pages-for-the-emailed-links).
 
 ## Types
 
@@ -51,6 +59,8 @@ export interface User {
   login: string
   name: string
   email: string
+  /** Whether the user followed a link sent to `email`. */
+  email_verified: boolean
   role: Role
 }
 
@@ -72,6 +82,20 @@ export interface ChangePasswordRequest {
   new_password: string
 }
 
+/** The token from the link: the part after `#token=`. */
+export interface VerifyEmailRequest {
+  token: string
+}
+
+export interface ForgotPasswordRequest {
+  email: string
+}
+
+export interface ResetPasswordRequest {
+  token: string
+  new_password: string
+}
+
 /** The body of every error the API writes itself. */
 export interface ApiErrorBody {
   error: string
@@ -83,7 +107,7 @@ Fields the API does not know are ignored. A missing field or a field of the wron
 
 ## POST /api/signup
 
-Creates an account. It does **not** sign the user in.
+Creates an account and emails a link to verify the address. It does **not** sign the user in.
 
 ```json
 {
@@ -97,12 +121,19 @@ Creates an account. It does **not** sign the user in.
 `201 Created`:
 
 ```json
-{ "login": "alice", "name": "Alice Smith", "email": "alice@example.com", "role": "User" }
+{
+  "login": "alice",
+  "name": "Alice Smith",
+  "email": "alice@example.com",
+  "email_verified": false,
+  "role": "User"
+}
 ```
 
 The login and email come back trimmed and in lower case, as they are stored; show them from the
 response. To sign the user in right away, call `POST /api/signin` with the same login and
-password.
+password. Tell the user to check their inbox. The answer is the same when the email could not be
+sent; the user can then ask for another one (`POST /api/me/verification-email`).
 
 | Status | `error` | When |
 | --- | --- | --- |
@@ -183,6 +214,101 @@ cookie and stays signed in. `204 No Content`; the browser stores the new cookie 
 | `429` | `Too many requests, try again later` | More than 20 password requests a minute from this IP |
 | `503` | `Server is busy, try again later` | `Retry-After: 5` |
 
+## POST /api/me/verification-email
+
+Emails the signed-in user a new verification link. Send no body. `204 No Content`. Earlier
+links keep working until they expire.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `401` | `Unauthorized` | No live session |
+| `409` | `Email is already verified` | Nothing to do; refresh the user from `GET /api/me` |
+| `429` | `Too many attempts, try again later` | One was sent less than a minute ago, or five today; see `Retry-After` (up to a day) |
+| `429` | `Too many requests, try again later` | The per-IP limit; see `Retry-After` |
+| `503` | `Server is busy, try again later` | Too many emails are waiting to go out; `Retry-After: 5` |
+
+## POST /api/email/verify
+
+Marks the email as verified with the token from a verification link. No session is needed: the
+link may be opened on another device. `204 No Content`; `GET /api/me` shows
+`email_verified: true` from then on.
+
+```json
+{ "token": "3wwZIp4EdPV3nCN-EW3Zk8viAXEKEQAIp3kdKjyuSZA" }
+```
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `400` | `Link is invalid or has expired` | The token is malformed, unknown, already used, more than 24 hours old, or was sent to an address the user no longer has. The API never says which |
+| `429` | `Too many requests, try again later` | The per-IP limit |
+
+A link works once. If the user opens it twice, the second time is a 400 even though the email is
+verified; when the user is signed in, check `GET /api/me` before showing an error.
+
+## POST /api/password/forgot
+
+Emails a password reset link to the address, if an active account has it.
+
+```json
+{ "email": "alice@example.com" }
+```
+
+`202 Accepted`, with no body, **whether or not an account has the address**: the answer never
+tells who has an account here. Show the same message in every case, such as "If an account
+uses this address, we have sent it a link. Check your inbox." The email is case-insensitive.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `400` | `email address is not valid` | The address does not have the shape of one |
+| `429` | `Too many requests, try again later` | The per-IP limit |
+
+No email is sent, still with 202, for an unknown address, a blocked account, or when this
+account already got a reset email in the last minute or five today.
+
+## POST /api/password/reset
+
+Sets a new password with the token from a reset link. `204 No Content`, with no cookie: every
+session of the user has ended, this browser's included, and the user signs in with the new
+password. The email counts as verified from then on.
+
+```json
+{ "token": "3wwZIp4EdPV3nCN-EW3Zk8viAXEKEQAIp3kdKjyuSZA", "new_password": "a new long passphrase" }
+```
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `400` | `Link is invalid or has expired` | The token is malformed, unknown, already used or more than an hour old. Offer to send a new link |
+| `400` | A password message from [Validation](#validation) | The new password breaks a rule. The link still works: let the user try another password |
+| `403` | `Account is blocked` | The account was blocked after the link was sent |
+| `429` | `Too many requests, try again later` | The per-IP limit |
+| `503` | `Server is busy, try again later` | `Retry-After: 5`. The link still works |
+
+A login locked by failed sign-ins is unlocked by a successful reset.
+
+## Pages for the emailed links
+
+The emails link to two pages of the frontend, at the site address the backend is configured with
+(`PUBLIC_URL`, `http://localhost:5173` in development):
+
+| Page | Link in the email | What it does |
+| --- | --- | --- |
+| `/verify-email` | `/verify-email#token=<43 characters>` | Posts the token to `POST /api/email/verify` when it opens, then shows the result |
+| `/reset-password` | `/reset-password#token=<43 characters>` | Shows a form for the new password; posts the token and the password to `POST /api/password/reset` on submit |
+
+- **The token is in the URL fragment** (after `#`), which browsers never send to a server, so it
+  stays out of server logs and `Referer` headers. Read it with
+  `new URLSearchParams(location.hash.slice(1)).get('token')`.
+- **Remove it from the address bar** right away, before any request:
+  `history.replaceState(null, '', location.pathname)`. Then it does not stay in the history or
+  get copied with the URL.
+- **Load nothing from other sites on these pages** (analytics, fonts, images), so the token
+  cannot leak to them.
+- **The reset page posts only when the user submits.** Some mail services open links in emails
+  to scan them; a page that reset on load could use up the link before the user saw it. The
+  verify page may post on load, since verifying twice changes nothing.
+- A missing token, or a 400 `Link is invalid or has expired`, means the user needs a new link:
+  offer "send a new link" (forgot password, or `POST /api/me/verification-email` when signed in).
+
 ## Errors
 
 Errors the API writes have a JSON body `{ "error": "<message>" }`. The messages are English and
@@ -209,7 +335,7 @@ first gives faster feedback; the server stays the authority.
 | Field | Rule | Message |
 | --- | --- | --- |
 | `login` | Trimmed and lower-cased by the server, then 3 to 32 characters of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or digit | `login must be 3 to 32 characters of a-z, 0-9, '.', '_' or '-', starting with a letter or digit` |
-| `email` | Trimmed and lower-cased, then one `@` with text before it, a domain with a dot not at its start or end, no spaces, at most 254 characters. The address is not verified | `email address is not valid` |
+| `email` | Trimmed and lower-cased, then one `@` with text before it, a domain with a dot not at its start or end, no spaces, at most 254 characters. Whether the address works is checked by the verification email | `email address is not valid` |
 | `name` | Trimmed, then 1 to 100 characters without control characters (line breaks, tabs) | `name must be 1 to 100 characters, without control characters` |
 | `password`, `new_password` | 15 to 128 characters | `password must be 15 to 128 characters long` |
 | `password`, `new_password` | Not the same as the login or the email, ignoring case | `password must not be the same as the login or email` |
@@ -266,6 +392,10 @@ sequenceDiagram
   for an unattended computer. Requests the user causes keep it alive on their own.
 - **After a password change** the user stays signed in here; tell them other devices were signed
   out.
+- **After a password reset** no browser is signed in, this one included: show the sign-in form
+  with a message that the password was changed.
+- **`email_verified: false`** restricts nothing yet. Show a reminder with a "send the link
+  again" button (`POST /api/me/verification-email`).
 
 ## Example client
 
@@ -292,8 +422,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   })
 
   if (response.ok) {
-    // 204 No Content has no body.
-    return (response.status === 204 ? undefined : await response.json()) as T
+    // 202 and 204 come without a body.
+    return (response.status === 202 || response.status === 204
+      ? undefined
+      : await response.json()) as T
   }
 
   // Errors from the API are JSON; errors from the HTTP framework are plain text or empty.
@@ -310,14 +442,22 @@ export const authApi = {
   logout: () => request<void>('POST', '/logout'),
   logoutAll: () => request<void>('POST', '/logout-all'),
   changePassword: (data: ChangePasswordRequest) => request<void>('PUT', '/me/password', data),
+  sendVerificationEmail: () => request<void>('POST', '/me/verification-email'),
+  verifyEmail: (data: VerifyEmailRequest) => request<void>('POST', '/email/verify', data),
+  forgotPassword: (data: ForgotPasswordRequest) => request<void>('POST', '/password/forgot', data),
+  resetPassword: (data: ResetPasswordRequest) => request<void>('POST', '/password/reset', data),
 }
 ```
 
 ## In development
 
 - All browser requests reach the backend through the Vite proxy, from one address, so they share
-  one per-IP budget of 20 password requests a minute. If testing hits
-  `Too many requests, try again later`, wait a minute or restart the backend.
+  one per-IP budget of 20 requests a minute to the password and email-link endpoints. If testing
+  hits `Too many requests, try again later`, wait a minute or restart the backend.
+- **Emails go to Mailpit**, not to real mailboxes: open http://localhost:8025 to read them and
+  follow the links. Mailpit runs with `docker compose up`.
+- A user gets one email a minute and five a day of each kind. To send more while testing:
+  `DELETE FROM email_links WHERE user_id = (SELECT id FROM users WHERE login = 'alice');`
 - A login locked by test attempts can be freed in the database:
   `DELETE FROM login_attempts WHERE login_key = 'alice';`
 - The backend does not start without `PASSWORD_PEPPER` in `.env`; see `README.md` ("How to Run").

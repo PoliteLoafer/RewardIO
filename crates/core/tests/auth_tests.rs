@@ -1,7 +1,9 @@
 mod common;
 
 use common::{PASSWORD, fixture, password, sign_up_request};
-use rewardio_core::{AuthError, AuthService, SessionToken, User, UserId, UserRole, UserStatus};
+use rewardio_core::{
+    AuthError, AuthService, LinkPurpose, SecretToken, User, UserId, UserRole, UserStatus,
+};
 use std::sync::atomic::Ordering;
 use time::Duration;
 
@@ -24,6 +26,7 @@ async fn sign_up_stores_a_normalized_user_with_a_hashed_password() {
             login: "alice.smith".to_string(),
             name: "Alice Smith".to_string(),
             email: "alice@example.com".to_string(),
+            email_verified: false,
             role: UserRole::User,
             status: UserStatus::Active,
         }
@@ -226,7 +229,7 @@ async fn an_outdated_hash_is_replaced_at_sign_in() {
 #[tokio::test]
 async fn malformed_or_unknown_tokens_do_not_authenticate() {
     let f = fixture();
-    let unknown = SessionToken::generate().unwrap().encode();
+    let unknown = SecretToken::generate().unwrap().encode();
 
     for token in ["", "garbage", unknown.as_str()] {
         assert_eq!(f.service.authenticate(token).await, Ok(None), "{token}");
@@ -432,9 +435,341 @@ async fn a_weak_new_password_is_rejected() {
     );
 }
 
+#[tokio::test]
+async fn a_password_change_cancels_reset_links() {
+    let f = fixture();
+    let (id, _) = signed_in_alice(&f).await;
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let reset_token = f.mailer.last_token(LinkPurpose::ResetPassword);
+    let user = f.users.user(id);
+
+    f.service
+        .change_password(&user, &password(PASSWORD), &password(NEW_PASSWORD))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.service
+            .reset_password(&reset_token, &password("yet another long passphrase"))
+            .await,
+        Err(AuthError::InvalidLink)
+    );
+    assert_eq!(f.users.hash_of(id), format!("fake:{NEW_PASSWORD}"));
+}
+
+// ---- email verification ----
+
+#[tokio::test]
+async fn sign_up_emails_a_verification_link() {
+    let f = fixture();
+
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "Alice@Example.com"))
+        .await
+        .unwrap();
+
+    assert!(!user.email_verified);
+    let (to, token) = f.mailer.last(LinkPurpose::VerifyEmail).unwrap();
+    assert_eq!(to, "alice@example.com");
+    assert_eq!(token.len(), 43);
+    assert_eq!(f.links.count(), 1);
+}
+
+#[tokio::test]
+async fn a_mail_failure_does_not_fail_sign_up() {
+    let f = fixture();
+    f.mailer.failing.store(true, Ordering::SeqCst);
+
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+
+    assert_eq!(f.users.user(user.id).login, "alice");
+    assert_eq!(f.mailer.count(), 0);
+}
+
+#[tokio::test]
+async fn the_verification_link_verifies_the_email_once() {
+    let f = fixture();
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::VerifyEmail);
+
+    f.service.verify_email(&token).await.unwrap();
+
+    assert!(f.users.user(user.id).email_verified);
+    assert_eq!(f.links.count(), 0);
+    assert_eq!(
+        f.service.verify_email(&token).await,
+        Err(AuthError::InvalidLink)
+    );
+}
+
+#[tokio::test]
+async fn an_expired_verification_link_is_refused() {
+    let f = fixture();
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::VerifyEmail);
+
+    f.clock.advance(Duration::hours(24));
+
+    assert_eq!(
+        f.service.verify_email(&token).await,
+        Err(AuthError::InvalidLink)
+    );
+    assert!(!f.users.user(user.id).email_verified);
+}
+
+#[tokio::test]
+async fn a_link_for_a_previous_address_verifies_nothing() {
+    let f = fixture();
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::VerifyEmail);
+    f.users.set_email(user.id, "alice@new.example");
+
+    assert_eq!(
+        f.service.verify_email(&token).await,
+        Err(AuthError::InvalidLink)
+    );
+    assert!(!f.users.user(user.id).email_verified);
+}
+
+#[tokio::test]
+async fn malformed_unknown_and_foreign_tokens_are_invalid_links() {
+    let f = fixture();
+    f.users.insert("alice", &format!("fake:{PASSWORD}"));
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let reset_token = f.mailer.last_token(LinkPurpose::ResetPassword);
+    let unknown = SecretToken::generate().unwrap().encode();
+
+    for token in ["", "not a token", unknown.as_str(), reset_token.as_str()] {
+        assert_eq!(
+            f.service.verify_email(token).await,
+            Err(AuthError::InvalidLink),
+            "{token}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verification_emails_are_limited_and_stop_once_verified() {
+    let f = fixture();
+    let user = f
+        .service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.service.send_verification_email(&user).await,
+        Err(AuthError::TooManyAttempts {
+            retry_after_secs: 60
+        })
+    );
+    f.clock.advance(Duration::minutes(1));
+    f.service.send_verification_email(&user).await.unwrap();
+    assert_eq!(f.mailer.count(), 2);
+
+    // Either link works.
+    let token = f.mailer.last_token(LinkPurpose::VerifyEmail);
+    f.service.verify_email(&token).await.unwrap();
+    let verified = f.users.user(user.id);
+    assert_eq!(
+        f.service.send_verification_email(&verified).await,
+        Err(AuthError::EmailAlreadyVerified)
+    );
+}
+
+#[tokio::test]
+async fn purge_deletes_email_links_after_a_day() {
+    let f = fixture();
+    f.service
+        .sign_up(sign_up_request("alice", "alice@example.com"))
+        .await
+        .unwrap();
+
+    f.clock.advance(Duration::hours(23));
+    f.service.purge_expired().await.unwrap();
+    assert_eq!(f.links.count(), 1);
+
+    // Older than a day: the daily limit no longer counts it.
+    f.clock.advance(Duration::minutes(61));
+    f.service.purge_expired().await.unwrap();
+    assert_eq!(f.links.count(), 0);
+}
+
+// ---- password reset ----
+
+const RESET_PASSWORD: &str = "a fresh password after a reset";
+
+#[tokio::test]
+async fn a_reset_is_emailed_only_for_an_active_account() {
+    let f = fixture();
+    let alice = f.users.insert("alice", &format!("fake:{PASSWORD}"));
+    let bob = f.users.insert("bob", &format!("fake:{PASSWORD}"));
+    f.users.set_status(bob, UserStatus::Blocked);
+
+    for email in [
+        " Alice@Example.com",
+        "nobody@example.com",
+        "bob@example.com",
+    ] {
+        f.service.request_password_reset(email).await.unwrap();
+    }
+
+    assert_eq!(f.mailer.count(), 1);
+    let (to, _) = f.mailer.last(LinkPurpose::ResetPassword).unwrap();
+    assert_eq!(to, f.users.user(alice).email);
+    assert!(matches!(
+        f.service.request_password_reset("not an email").await,
+        Err(AuthError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn reset_requests_are_limited_without_saying_so() {
+    let f = fixture();
+    f.users.insert("alice", &format!("fake:{PASSWORD}"));
+
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+
+    assert_eq!(f.mailer.count(), 1);
+}
+
+#[tokio::test]
+async fn a_reset_sets_the_password_ends_sessions_and_verifies_the_email() {
+    let f = fixture();
+    let (id, session) = signed_in_alice(&f).await;
+    for _ in 0..5 {
+        let _ = f.service.sign_in("alice", &password("wrong guess")).await;
+    }
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::ResetPassword);
+
+    f.service
+        .reset_password(&token, &password(RESET_PASSWORD))
+        .await
+        .unwrap();
+
+    assert_eq!(f.users.hash_of(id), format!("fake:{RESET_PASSWORD}"));
+    assert_eq!(f.sessions.count_for(id), 0);
+    assert_eq!(f.service.authenticate(&session.encode()).await, Ok(None));
+    assert!(f.users.user(id).email_verified);
+    assert_eq!(f.attempts.failures("alice"), 0);
+    // The link worked once, and the new password signs in.
+    assert_eq!(
+        f.service
+            .reset_password(&token, &password("one more long passphrase"))
+            .await,
+        Err(AuthError::InvalidLink)
+    );
+    f.service
+        .sign_in("alice", &password(RESET_PASSWORD))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_reset_leaves_the_link_working() {
+    let f = fixture();
+    let id = f.users.insert("alice", &format!("fake:{PASSWORD}"));
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::ResetPassword);
+
+    let weak = f.service.reset_password(&token, &password("short")).await;
+    f.hasher.busy.store(true, Ordering::SeqCst);
+    let busy = f
+        .service
+        .reset_password(&token, &password(RESET_PASSWORD))
+        .await;
+    f.hasher.busy.store(false, Ordering::SeqCst);
+
+    assert!(matches!(weak, Err(AuthError::InvalidInput(_))), "{weak:?}");
+    assert_eq!(busy, Err(AuthError::Busy));
+    f.service
+        .reset_password(&token, &password(RESET_PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(f.users.hash_of(id), format!("fake:{RESET_PASSWORD}"));
+}
+
+#[tokio::test]
+async fn a_reset_link_expires_after_an_hour() {
+    let f = fixture();
+    let id = f.users.insert("alice", &format!("fake:{PASSWORD}"));
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::ResetPassword);
+
+    f.clock.advance(Duration::hours(1));
+
+    assert_eq!(
+        f.service
+            .reset_password(&token, &password(RESET_PASSWORD))
+            .await,
+        Err(AuthError::InvalidLink)
+    );
+    assert_eq!(f.users.hash_of(id), format!("fake:{PASSWORD}"));
+}
+
+#[tokio::test]
+async fn a_blocked_account_cannot_be_reset() {
+    let f = fixture();
+    let id = f.users.insert("alice", &format!("fake:{PASSWORD}"));
+    f.service
+        .request_password_reset("alice@example.com")
+        .await
+        .unwrap();
+    let token = f.mailer.last_token(LinkPurpose::ResetPassword);
+    f.users.set_status(id, UserStatus::Blocked);
+
+    assert_eq!(
+        f.service
+            .reset_password(&token, &password(RESET_PASSWORD))
+            .await,
+        Err(AuthError::AccountBlocked)
+    );
+    assert_eq!(f.users.hash_of(id), format!("fake:{PASSWORD}"));
+}
+
 // ---- helpers ----
 
-async fn signed_in_alice(f: &common::Fixture) -> (UserId, SessionToken) {
+async fn signed_in_alice(f: &common::Fixture) -> (UserId, SecretToken) {
     let id = f.users.insert("alice", &format!("fake:{PASSWORD}"));
     let signed_in = f
         .service

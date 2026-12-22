@@ -52,11 +52,19 @@ impl App {
 
     pub fn router_from_state(state: AppState) -> Router {
         // The routes that check a password or create an account cost a hash each, and are what
-        // a password-guessing script calls: they are rate limited per client address.
+        // a password-guessing script calls; the ones that send an email could flood mailboxes.
+        // They are rate limited per client address.
         let password_routes = Router::new()
             .route("/api/signup", post(auth::signup))
             .route("/api/signin", post(auth::signin))
             .route("/api/me/password", put(auth::change_password))
+            .route(
+                "/api/me/verification-email",
+                post(auth::send_verification_email),
+            )
+            .route("/api/email/verify", post(auth::verify_email))
+            .route("/api/password/forgot", post(auth::forgot_password))
+            .route("/api/password/reset", post(auth::reset_password))
             .route_layer(middleware::from_fn_with_state(
                 state.clone(),
                 rate_limit::limit_password_requests,

@@ -3,11 +3,13 @@
 //! test uses logins of its own, so the tests can share one database and run in parallel.
 
 use rewardio_core::{
-    Admission, LockoutPolicy, LoginAttemptRepository, NewUser, PasswordHash, RepositoryError,
-    Session, SessionRepository, SessionTokenHash, UserId, UserRepository, UserRole, UserStatus,
+    Admission, EmailLink, EmailLinkPolicy, EmailLinkRepository, LinkPurpose, LockoutPolicy,
+    LoginAttemptRepository, NewUser, PasswordHash, RepositoryError, SecretToken, Session,
+    SessionRepository, TokenHash, User, UserId, UserRepository, UserRole, UserStatus,
 };
 use rewardio_infra::{
-    PostgresLoginAttemptRepository, PostgresSessionRepository, PostgresUserRepository,
+    PostgresEmailLinkRepository, PostgresLoginAttemptRepository, PostgresSessionRepository,
+    PostgresUserRepository,
 };
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
@@ -172,7 +174,7 @@ fn session(user_id: UserId, byte: u8, start: OffsetDateTime) -> Session {
     );
     hash[4..8].copy_from_slice(&user_id.0.to_le_bytes());
     Session {
-        token_hash: SessionTokenHash(hash),
+        token_hash: TokenHash(hash),
         user_id,
         created_at: start,
         last_seen_at: start,
@@ -348,4 +350,229 @@ async fn stale_attempts_are_purged() {
             Admission::Allowed
         );
     }
+}
+
+// ---- email verification and password reset ----
+
+#[tokio::test]
+async fn users_are_found_by_email_and_their_email_verified() {
+    let Some(pool) = database().await else { return };
+    let users = PostgresUserRepository::new(pool);
+    let login = unique("verify");
+    let email = format!("{login}@example.com");
+    let created = users.create(new_user(&login)).await.unwrap();
+    assert!(!created.email_verified);
+
+    assert_eq!(
+        users.find_by_email(&email).await.unwrap(),
+        Some(created.clone())
+    );
+    assert!(
+        !users
+            .mark_email_verified(created.id, "other@example.com", now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        users
+            .mark_email_verified(created.id, &email, now())
+            .await
+            .unwrap()
+    );
+    // Verifying again changes nothing and still reports the address.
+    assert!(
+        users
+            .mark_email_verified(created.id, &email, now())
+            .await
+            .unwrap()
+    );
+
+    let found = users.find_by_id(created.id).await.unwrap().unwrap();
+    assert_eq!(
+        found,
+        User {
+            email_verified: true,
+            ..created
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_reset_sets_the_password_hash_whatever_it_was() {
+    let Some(pool) = database().await else { return };
+    let users = PostgresUserRepository::new(pool);
+    let created = users.create(new_user(&unique("reset"))).await.unwrap();
+
+    users
+        .set_password_hash(created.id, &PasswordHash::new("hash-2".to_string()))
+        .await
+        .unwrap();
+
+    let account = users.find_account_by_id(created.id).await.unwrap().unwrap();
+    assert_eq!(account.password_hash.as_str(), "hash-2");
+}
+
+fn link(user: &User, purpose: LinkPurpose, created_at: OffsetDateTime) -> EmailLink {
+    EmailLink {
+        token_hash: SecretToken::generate()
+            .expect("the OS random number generator works")
+            .hash(),
+        user_id: user.id,
+        purpose,
+        email: user.email.clone(),
+        created_at,
+        expires_at: created_at + purpose.lifetime(),
+    }
+}
+
+#[tokio::test]
+async fn an_email_link_is_found_and_taken_once() {
+    let Some(pool) = database().await else { return };
+    let users = PostgresUserRepository::new(Arc::clone(&pool));
+    let links = PostgresEmailLinkRepository::new(pool);
+    let user = users.create(new_user(&unique("link"))).await.unwrap();
+    let verify = link(&user, LinkPurpose::VerifyEmail, now());
+
+    let admission = links
+        .issue(&verify, &EmailLinkPolicy::DEFAULT)
+        .await
+        .unwrap();
+
+    assert_eq!(admission, Admission::Allowed);
+    assert_eq!(
+        links
+            .find(&verify.token_hash, LinkPurpose::VerifyEmail)
+            .await
+            .unwrap(),
+        Some(verify.clone())
+    );
+    // A link of one purpose is no link of the other.
+    assert_eq!(
+        links
+            .take(&verify.token_hash, LinkPurpose::ResetPassword)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        links
+            .take(&verify.token_hash, LinkPurpose::VerifyEmail)
+            .await
+            .unwrap(),
+        Some(verify.clone())
+    );
+    assert_eq!(
+        links
+            .take(&verify.token_hash, LinkPurpose::VerifyEmail)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn concurrent_links_cannot_pass_the_daily_limit() {
+    let Some(pool) = database().await else { return };
+    let users = PostgresUserRepository::new(Arc::clone(&pool));
+    let links = Arc::new(PostgresEmailLinkRepository::new(pool));
+    let user = users.create(new_user(&unique("limit"))).await.unwrap();
+    let policy = EmailLinkPolicy {
+        min_interval: Duration::ZERO,
+        per_day: 3,
+    };
+    let at = now();
+
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let links = Arc::clone(&links);
+            let next = link(&user, LinkPurpose::ResetPassword, at);
+            tokio::spawn(async move { links.issue(&next, &policy).await.unwrap() })
+        })
+        .collect();
+    let mut allowed = 0;
+    for task in tasks {
+        if task.await.unwrap() == Admission::Allowed {
+            allowed += 1;
+        }
+    }
+
+    assert_eq!(allowed, 3);
+    // The other purpose has a limit of its own.
+    let verify = link(&user, LinkPurpose::VerifyEmail, at);
+    assert_eq!(
+        links.issue(&verify, &policy).await.unwrap(),
+        Admission::Allowed
+    );
+}
+
+#[tokio::test]
+async fn links_are_deleted_per_user_and_purpose_and_by_age() {
+    let Some(pool) = database().await else { return };
+    let users = PostgresUserRepository::new(Arc::clone(&pool));
+    let links = PostgresEmailLinkRepository::new(pool);
+    let user = users.create(new_user(&unique("purge"))).await.unwrap();
+    let start = now() - Duration::days(30);
+    let old = link(&user, LinkPurpose::VerifyEmail, start);
+    let reset = link(&user, LinkPurpose::ResetPassword, start + Duration::days(1));
+    let verify = link(&user, LinkPurpose::VerifyEmail, start + Duration::days(1));
+    for each in [&old, &reset, &verify] {
+        links.issue(each, &EmailLinkPolicy::DEFAULT).await.unwrap();
+    }
+
+    let purged = links
+        .delete_created_before(start + Duration::hours(1))
+        .await
+        .unwrap();
+    links
+        .delete_for_user(user.id, LinkPurpose::ResetPassword)
+        .await
+        .unwrap();
+
+    assert!(purged >= 1, "{purged}");
+    let find = |hash, purpose| links.find(hash, purpose);
+    assert_eq!(
+        find(&old.token_hash, LinkPurpose::VerifyEmail)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        find(&reset.token_hash, LinkPurpose::ResetPassword)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        find(&verify.token_hash, LinkPurpose::VerifyEmail)
+            .await
+            .unwrap(),
+        Some(verify.clone())
+    );
+}
+
+#[tokio::test]
+async fn a_link_for_an_unknown_user_is_not_stored() {
+    let Some(pool) = database().await else { return };
+    let links = PostgresEmailLinkRepository::new(pool);
+    let ghost = User {
+        id: UserId(i32::MAX),
+        login: "ghost".to_string(),
+        name: "Ghost".to_string(),
+        email: "ghost@example.com".to_string(),
+        email_verified: false,
+        role: UserRole::User,
+        status: UserStatus::Active,
+    };
+
+    let result = links
+        .issue(
+            &link(&ghost, LinkPurpose::VerifyEmail, now()),
+            &EmailLinkPolicy::DEFAULT,
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(RepositoryError::NotFound(_))),
+        "{result:?}"
+    );
 }

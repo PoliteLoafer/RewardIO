@@ -7,6 +7,7 @@ pub struct UserResponse {
     pub login: String,
     pub name: String,
     pub email: String,
+    pub email_verified: bool,
     pub role: UserRole,
 }
 
@@ -16,6 +17,7 @@ impl From<User> for UserResponse {
             login: user.login,
             name: user.name,
             email: user.email,
+            email_verified: user.email_verified,
             role: user.role,
         }
     }

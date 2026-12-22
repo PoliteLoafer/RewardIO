@@ -15,8 +15,9 @@ paths:
 - Successful responses are `(StatusCode, Json(dto))`. Errors are JSON `{ "error": "<message>" }`,
   built with `error::error_response`.
 - Each feature maps its service errors to statuses in one function, like `map_auth_error`:
-  `InvalidInput` → 400, `InvalidCredentials` → 401, `AccountBlocked` and `WrongCurrentPassword`
-  → 403 (the session is fine, so not 401), `AlreadyExists` → 409, `TooManyAttempts` → 429 and
+  `InvalidInput` and `InvalidLink` → 400, `InvalidCredentials` → 401, `AccountBlocked` and
+  `WrongCurrentPassword` → 403 (the session is fine, so not 401), `AlreadyExists` and
+  `EmailAlreadyVerified` → 409, `TooManyAttempts` → 429 and
   `Busy` → 503, both with `Retry-After`; `Repository` and `Internal` → 500. Changing a status or
   an error message is an API change: update the tests and the frontend.
 - A 500 response says "Internal server error" and nothing more; the details go to the log (as
@@ -34,8 +35,8 @@ paths:
 - A protected handler takes the `AuthUser` extractor (`auth/extract.rs`), which answers 401
   `{ "error": "Unauthorized" }` by itself when there is no live session.
 - Only `SessionCookie` builds, clears and reads the session cookie; see `security.md`.
-- A route that checks a password goes in the group behind `limit_password_requests` in
-  `App::router_from_state`.
+- A route that checks or sets a password, creates an account, or sends or uses an emailed link
+  goes in the group behind `limit_password_requests` in `App::router_from_state`.
 
 ## Tests
 

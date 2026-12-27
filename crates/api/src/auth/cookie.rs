@@ -1,5 +1,5 @@
 use axum::http::{HeaderMap, HeaderValue, header};
-use rewardio_core::SessionToken;
+use rewardio_core::auth::SecretToken;
 
 /// The cookie name over HTTPS. With the `__Host-` prefix, browsers accept the cookie only if it is
 /// `Secure`, has `Path=/` and no `Domain`, so another subdomain cannot set or replace it
@@ -36,7 +36,7 @@ impl SessionCookie {
     /// Never in practice: the name is a constant and the token is base64url, so the value is
     /// always a valid header.
     #[must_use]
-    pub fn set(&self, token: &SessionToken) -> HeaderValue {
+    pub fn set(&self, token: &SecretToken) -> HeaderValue {
         self.header(&token.encode(), self.max_age_secs)
     }
 
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn secure_cookie_uses_the_host_prefix() {
-        let token = SessionToken::generate().unwrap();
+        let token = SecretToken::generate().unwrap();
 
         let value = SessionCookie::new(true, 3600).set(&token);
 

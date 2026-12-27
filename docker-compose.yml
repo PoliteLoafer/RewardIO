@@ -20,10 +20,21 @@ services:
       - .env
     environment:
       - REWARDIO__POSTGRES_URL=postgres://rewardio:rewardio@postgres:5432/rewardio
+      # Emails go to Mailpit; set the real mail service and site address for production.
+      - REWARDIO__SMTP_URL=smtp://mailpit:1025
     volumes:
       - ./logs:/app/logs
     depends_on:
       - postgres
+      - mailpit
+
+  # Catches every email the backend sends and shows it at http://localhost:8025. Nothing reaches
+  # a real mailbox. Port 1025 (SMTP) is for a backend run with `cargo run` outside Docker.
+  mailpit:
+    image: axllent/mailpit:v1.35
+    ports:
+      - "8025:8025"
+      - "1025:1025"
 
   frontend:
     build: ./frontend

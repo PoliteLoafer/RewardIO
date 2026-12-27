@@ -1,6 +1,6 @@
 [package]
 name = "rewardio-infra"
-description = "RewardIO infrastructure: PostgreSQL repositories, password hashing and in-memory test doubles"
+description = "RewardIO infrastructure: PostgreSQL storage, password hashing and SMTP mail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,19 +13,16 @@ rewardio-core.workspace = true
 argon2 = { workspace = true, features = ["alloc", "getrandom", "password-hash"] }
 async-trait.workspace = true
 base64ct = { workspace = true, features = ["alloc"] }
+lettre = { workspace = true, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "time"] }
-thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 zeroize.workspace = true
 
-[features]
-# In-memory repositories for tests. Off in the server build, so it cannot be wired to them.
-memory = []
-
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+rewardio-testing.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true

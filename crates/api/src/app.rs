@@ -1,18 +1,17 @@
-use crate::AppState;
-use crate::auth::handlers as auth;
-use crate::config::Config;
-use crate::hello;
-use crate::security::{rate_limit, same_origin};
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::{
-    Router, middleware,
-    routing::{get, post, put},
-};
-use std::net::SocketAddr;
+//! Puts the features together into one router.
+
+use crate::http::ApiError;
+use crate::security::same_origin;
+use crate::state::AppState;
+use crate::{auth, frontend};
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::{Router, middleware};
+use std::path::Path;
 use std::time::Duration;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tower_http::timeout::TimeoutLayer;
 
 /// Largest request body accepted. Auth requests are a few hundred bytes.
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -21,9 +20,9 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 /// may wait for a hashing slot, plus the hash and the database.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Headers on every response. The API serves JSON only, so nothing may be cached, sniffed as
-/// another type, framed or allowed to load anything.
-const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
+/// Headers on every response that does not set them itself. The API serves JSON only, so nothing
+/// may be cached, sniffed as another type, framed or allowed to load anything.
+const SECURITY_HEADERS: [(HeaderName, &str); 5] = [
     (header::CACHE_CONTROL, "no-store"),
     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     (header::X_FRAME_OPTIONS, "DENY"),
@@ -34,136 +33,74 @@ const SECURITY_HEADERS: [(header::HeaderName, &str); 5] = [
     ),
 ];
 
-#[derive(Debug)]
-pub struct App {
-    pub config: Config,
-    pub state: AppState,
-}
+/// Every route of the server: the API under `/api` and, if `frontend` names the directory of the
+/// built site, the site everywhere else.
+///
+/// A new feature adds its own `router()` next to `auth::router`, and gets every layer below.
+pub fn router(state: AppState, frontend: Option<&Path>) -> Router {
+    let api = Router::new()
+        .merge(auth::router(state.auth_rate_limit.clone()))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(state);
 
-impl App {
-    #[must_use]
-    pub fn new(config: Config, state: AppState) -> Self {
-        Self { config, state }
-    }
+    let site = match frontend {
+        Some(dir) => Router::new().fallback_service(frontend::files(dir)),
+        None => Router::new().fallback(not_found),
+    };
 
-    pub fn router(&self) -> Router {
-        Self::router_from_state(self.state.clone())
-    }
+    let router = site
+        .nest("/api", api)
+        .layer(middleware::from_fn(same_origin::reject_cross_site_writes))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(limit_duration));
 
-    pub fn router_from_state(state: AppState) -> Router {
-        // The routes that check a password or create an account cost a hash each, and are what
-        // a password-guessing script calls: they are rate limited per client address.
-        let password_routes = Router::new()
-            .route("/api/signup", post(auth::signup))
-            .route("/api/signin", post(auth::signin))
-            .route("/api/me/password", put(auth::change_password))
-            .route_layer(middleware::from_fn_with_state(
-                state.clone(),
-                rate_limit::limit_password_requests,
-            ));
-
-        let router = Router::new()
-            .route("/api/hello", get(hello::handlers::hello))
-            .route("/api/me", get(auth::me))
-            .route("/api/logout", post(auth::logout))
-            .route("/api/logout-all", post(auth::logout_all))
-            .merge(password_routes)
-            .layer(middleware::from_fn(same_origin::reject_cross_site_writes))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                REQUEST_TIMEOUT,
+    SECURITY_HEADERS
+        .into_iter()
+        .fold(router, |router, (name, value)| {
+            router.layer(SetResponseHeaderLayer::if_not_present(
+                name,
+                HeaderValue::from_static(value),
             ))
-            .with_state(state);
-
-        SECURITY_HEADERS
-            .into_iter()
-            .fold(router, |router, (name, value)| {
-                router.layer(SetResponseHeaderLayer::if_not_present(
-                    name,
-                    HeaderValue::from_static(value),
-                ))
-            })
-    }
-
-    /// Serves the API on `0.0.0.0:<server_port>` until Ctrl+C or SIGTERM, then lets the
-    /// requests in flight finish.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the port cannot be bound or the server fails.
-    pub async fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let addr = SocketAddr::from(([0, 0, 0, 0], self.config.server_port));
-
-        tracing::info!(addr = %addr, "listening on server");
-
-        let app = self.router().layer(
-            tower_http::trace::TraceLayer::new_for_http()
-                .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
-                    tracing::span!(
-                        tracing::Level::INFO,
-                        "request",
-                        method = request.method().as_str(),
-                        uri = request.uri().path()
-                    )
-                })
-                .on_request(
-                    |_request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
-                        tracing::info!("started processing request");
-                    },
-                )
-                .on_response(
-                    |response: &axum::http::Response<_>,
-                     latency: std::time::Duration,
-                     _span: &tracing::Span| {
-                        let status = response.status();
-                        tracing::info!(
-                            latency = ?latency,
-                            status = %status.as_u16(),
-                            "finished processing request"
-                        );
-                    },
-                ),
-        );
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        // Connection info gives the rate limiter the client address.
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-        Ok(())
-    }
+        })
 }
 
-/// Resolves on Ctrl+C or SIGTERM (what `docker stop` sends).
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %error, "cannot listen for Ctrl+C");
-            std::future::pending::<()>().await;
-        }
-    };
+async fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "Not found")
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "cannot listen for SIGTERM");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
+}
 
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+/// Gives up on a request after [`REQUEST_TIMEOUT`]. The handler is dropped where it stands, which
+/// is why whatever must happen together is one transaction.
+async fn limit_duration(request: Request, next: Next) -> Result<Response, ApiError> {
+    tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+        .await
+        .map_err(|_elapsed| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Request took too long"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_takes_too_long_is_answered_503() {
+        let router = Router::new()
+            .route("/stuck", get(std::future::pending::<()>))
+            .layer(middleware::from_fn(limit_duration));
+        let started = tokio::time::Instant::now();
+
+        let request = Request::builder().uri("/stuck").body(Body::empty());
+        let response = router.oneshot(request.unwrap()).await.unwrap();
+
+        assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await;
+        assert_eq!(body.unwrap(), r#"{"error":"Request took too long"}"#);
     }
-    tracing::info!("shutting down");
 }

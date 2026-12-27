@@ -11,8 +11,9 @@ async fn every_response_carries_the_security_headers() {
     let app = TestApp::new();
 
     for response in [
-        app.get("/api/hello", None).await,
+        app.sign_up("alice").await,
         app.get("/api/me", None).await,
+        app.get("/api/no-such-route", None).await,
     ] {
         assert_eq!(response.header("cache-control"), "no-store");
         assert_eq!(response.header("x-content-type-options"), "nosniff");
@@ -77,7 +78,8 @@ async fn same_origin_writes_and_cross_site_reads_pass() {
             ("host", "localhost:5173"),
         ]))
         .await;
-    let mut read = request("GET", "/api/hello", None, Body::empty());
+    let cookie = same_origin.cookie();
+    let mut read = request("GET", "/api/me", Some(&cookie), Body::empty());
     read.headers_mut()
         .insert("sec-fetch-site", "cross-site".parse().unwrap());
     let cross_site_read = app.send(read).await;
@@ -92,7 +94,7 @@ fn signin_from(forwarded_for: &'static str) -> axum::http::Request<Body> {
 
 #[tokio::test]
 async fn password_routes_are_rate_limited_per_client() {
-    let app = TestApp::with(Settings {
+    let app = TestApp::with(&Settings {
         requests_per_minute: 3,
         trusted_proxy_hops: 1,
         ..Settings::default()
@@ -119,8 +121,26 @@ async fn password_routes_are_rate_limited_per_client() {
 }
 
 #[tokio::test]
+async fn ipv4_clients_behind_a_dual_stack_proxy_have_their_own_limits() {
+    let app = TestApp::with(&Settings {
+        requests_per_minute: 1,
+        trusted_proxy_hops: 1,
+        ..Settings::default()
+    });
+
+    for (entry, status) in [
+        ("::ffff:203.0.113.7", StatusCode::UNAUTHORIZED),
+        ("::ffff:198.51.100.1", StatusCode::UNAUTHORIZED),
+        // The first client again, as another proxy might write it.
+        ("203.0.113.7:51234", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        assert_eq!(app.send(signin_from(entry)).await.status, status, "{entry}");
+    }
+}
+
+#[tokio::test]
 async fn signup_counts_against_the_same_limit() {
-    let app = TestApp::with(Settings {
+    let app = TestApp::with(&Settings {
         requests_per_minute: 1,
         ..Settings::default()
     });
@@ -133,8 +153,34 @@ async fn signup_counts_against_the_same_limit() {
 }
 
 #[tokio::test]
+async fn routes_that_send_or_use_emailed_links_are_rate_limited() {
+    for (uri, body) in [
+        (
+            "/api/password/forgot",
+            json!({ "email": "alice@example.com" }),
+        ),
+        (
+            "/api/password/reset",
+            json!({ "token": "x", "new_password": "x" }),
+        ),
+        ("/api/email/verify", json!({ "token": "x" })),
+        ("/api/me/verification-email", json!({})),
+    ] {
+        let app = TestApp::with(&Settings {
+            requests_per_minute: 1,
+            ..Settings::default()
+        });
+
+        app.post(uri, body.clone(), None).await;
+        let limited = app.post(uri, body, None).await;
+
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn reading_the_session_is_not_rate_limited() {
-    let app = TestApp::with(Settings {
+    let app = TestApp::with(&Settings {
         requests_per_minute: 1,
         ..Settings::default()
     });
@@ -160,4 +206,8 @@ async fn oversized_bodies_are_refused() {
         .await;
 
     assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response.body,
+        json!({ "error": "Request body is too large" })
+    );
 }

@@ -1,7 +1,8 @@
-use rewardio_core::SessionPolicy;
-use rewardio_infra::Pepper;
+use rewardio_core::auth::SessionPolicy;
+use rewardio_infra::auth::{MailSettings, Pepper};
 use serde::Deserialize;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Runtime settings, read from defaults, `.env` and the environment.
 #[derive(Deserialize, Clone)]
@@ -25,9 +26,19 @@ pub struct Config {
     /// How many reverse proxies in front of the server append to `X-Forwarded-For`. 0 means
     /// clients connect directly, and the header is ignored (anyone can send it).
     pub trusted_proxy_hops: usize,
+    /// Where emails go out through; see [`MailSettings::smtp_url`]. Holds the SMTP password.
+    pub smtp_url: String,
+    /// The `From` of the emails, e.g. `RewardIO <no-reply@example.com>`.
+    pub mail_from: String,
+    /// The address of the site that emailed links open.
+    pub public_url: String,
+    /// The directory of the built frontend (`npm run build`) to serve next to the API, or empty to
+    /// serve only the API; see [`Config::frontend`].
+    pub frontend_dir: String,
 }
 
-// Written by hand so the peppers and the database password never reach logs (M-PUBLIC-DEBUG).
+// Written by hand so the peppers and the database and SMTP passwords never reach logs
+// (M-PUBLIC-DEBUG).
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -52,6 +63,10 @@ impl fmt::Debug for Config {
                 &self.session_absolute_timeout_secs,
             )
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("smtp_url", &"<redacted>")
+            .field("mail_from", &self.mail_from)
+            .field("public_url", &self.public_url)
+            .field("frontend_dir", &self.frontend_dir)
             .finish()
     }
 }
@@ -95,6 +110,13 @@ impl Config {
             .set_default("session_idle_timeout_secs", 30 * 60)?
             .set_default("session_absolute_timeout_secs", 12 * 60 * 60)?
             .set_default("trusted_proxy_hops", 0)?
+            // Mailpit, the local mail catcher that `docker-compose.yml` runs: nothing reaches a
+            // real mailbox until these point to a mail service and the site's real address.
+            .set_default("smtp_url", "smtp://localhost:1025")?
+            .set_default("mail_from", "RewardIO <no-reply@rewardio.localhost>")?
+            .set_default("public_url", "http://localhost:5173")?
+            // In development the Vite dev server serves the frontend.
+            .set_default("frontend_dir", "")?
             .add_source(config::Environment::default().source(vars.clone()))
             .add_source(
                 config::Environment::with_prefix("REWARDIO")
@@ -131,9 +153,39 @@ impl Config {
         Ok((current, previous))
     }
 
+    #[must_use]
+    pub fn mail_settings(&self) -> MailSettings {
+        MailSettings {
+            smtp_url: self.smtp_url.clone(),
+            from: self.mail_from.clone(),
+            public_url: self.public_url.clone(),
+        }
+    }
+
+    /// Where the built frontend is, if this server is to serve it.
+    ///
     /// # Errors
     ///
-    /// Returns a message if the session timeouts are zero or contradict each other.
+    /// Returns a message if the directory has no `index.html`: the site would answer every page
+    /// with 404.
+    pub fn frontend(&self) -> Result<Option<PathBuf>, String> {
+        if self.frontend_dir.trim().is_empty() {
+            return Ok(None);
+        }
+        let dir = PathBuf::from(&self.frontend_dir);
+        if dir.join("index.html").is_file() {
+            Ok(Some(dir))
+        } else {
+            Err(format!(
+                "FRONTEND_DIR has no index.html: {}",
+                self.frontend_dir
+            ))
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Returns a message if the session timeouts are out of range or contradict each other.
     pub fn session_policy(&self) -> Result<SessionPolicy, String> {
         SessionPolicy::from_secs(
             self.session_idle_timeout_secs,
@@ -167,6 +219,8 @@ mod tests {
         assert_eq!(config.session_idle_timeout_secs, 1800);
         assert_eq!(config.session_absolute_timeout_secs, 43_200);
         assert_eq!(config.trusted_proxy_hops, 0);
+        assert_eq!(config.smtp_url, "smtp://localhost:1025");
+        assert_eq!(config.public_url, "http://localhost:5173");
     }
 
     #[test]
@@ -221,6 +275,17 @@ mod tests {
     }
 
     #[test]
+    fn the_frontend_is_served_only_from_a_built_directory() {
+        assert_eq!(load(&[]).frontend(), Ok(None));
+
+        let missing = load(&[("FRONTEND_DIR", "no/such/directory")]);
+        assert_eq!(
+            missing.frontend().unwrap_err(),
+            "FRONTEND_DIR has no index.html: no/such/directory"
+        );
+    }
+
+    #[test]
     fn debug_hides_secrets() {
         let pepper = format!("v1:{SECRET}");
         let config = load(&[
@@ -230,12 +295,14 @@ mod tests {
                 "POSTGRES_URL",
                 "postgres://rewardio:db-password@db:5432/rewardio",
             ),
+            ("SMTP_URL", "smtps://rewardio:smtp-password@mail.example"),
         ]);
 
         let debug = format!("{config:?}");
 
         assert!(!debug.contains(SECRET), "pepper leaked: {debug}");
         assert!(!debug.contains("db-password"), "password leaked: {debug}");
+        assert!(!debug.contains("smtp-password"), "password leaked: {debug}");
         assert!(debug.contains("server_port: 3000"));
     }
 }

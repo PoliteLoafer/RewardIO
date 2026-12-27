@@ -1,13 +1,11 @@
 mod common;
 
-use async_trait::async_trait;
+use axum::body::Body;
 use axum::http::StatusCode;
 use common::{PASSWORD, SESSION_SECS, Settings, TestApp};
-use rewardio_core::{
-    Account, NewUser, PasswordHash, RepositoryError, User, UserId, UserRepository, UserStatus,
-};
+use rewardio_core::auth::LinkPurpose;
 use serde_json::json;
-use std::sync::Arc;
+use time::Duration;
 
 const NEW_PASSWORD: &str = "a brand new long passphrase";
 
@@ -37,6 +35,7 @@ async fn signup_creates_an_account_without_signing_in() {
             "login": "alice",
             "name": "Alice Smith",
             "email": "alice@example.com",
+            "email_verified": false,
             "role": "User",
         })
     );
@@ -121,7 +120,7 @@ async fn signin_sets_a_hardened_session_cookie() {
 
 #[tokio::test]
 async fn over_https_the_cookie_is_secure_and_host_bound() {
-    let app = TestApp::with(Settings {
+    let app = TestApp::with(&Settings {
         cookie_secure: true,
         ..Settings::default()
     });
@@ -222,6 +221,7 @@ async fn me_returns_the_user_of_a_live_session() {
             "login": "alice",
             "name": "Alice Smith",
             "email": "alice@example.com",
+            "email_verified": false,
             "role": "User",
         })
     );
@@ -302,9 +302,7 @@ async fn a_blocked_user_is_signed_out_and_cannot_sign_in() {
     let app = TestApp::new();
     let cookie = app.signed_in("alice").await;
 
-    app.users
-        .set_status(UserId(1), UserStatus::Blocked)
-        .unwrap();
+    app.block("alice");
 
     assert_eq!(
         app.get("/api/me", Some(&cookie)).await.status,
@@ -409,57 +407,360 @@ async fn changing_the_password_needs_a_session() {
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 
-// ---- failures ----
+// ---- email verification ----
 
-/// A user repository whose database is down.
-#[derive(Debug)]
-struct BrokenUsers;
+const INVALID_LINK: &str = "Link is invalid or has expired";
 
-const DB_ERROR: &str = "connection refused by 10.0.0.5:5432";
+#[tokio::test]
+async fn signup_emails_a_verification_link() {
+    let app = TestApp::new();
 
-fn broken() -> RepositoryError {
-    RepositoryError::Infrastructure(DB_ERROR.to_string())
+    app.sign_up("alice").await;
+    app.deliver_emails().await;
+
+    let sent = app.mailer.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "alice@example.com");
+    assert_eq!(sent[0].purpose, LinkPurpose::VerifyEmail);
 }
 
-#[async_trait]
-impl UserRepository for BrokenUsers {
-    async fn create(&self, _user: NewUser) -> Result<User, RepositoryError> {
-        Err(broken())
-    }
-    async fn find_by_id(&self, _id: UserId) -> Result<Option<User>, RepositoryError> {
-        Err(broken())
-    }
-    async fn find_account_by_login(
-        &self,
-        _login: &str,
-    ) -> Result<Option<Account>, RepositoryError> {
-        Err(broken())
-    }
-    async fn find_account_by_id(&self, _id: UserId) -> Result<Option<Account>, RepositoryError> {
-        Err(broken())
-    }
-    async fn replace_password_hash(
-        &self,
-        _id: UserId,
-        _current: &PasswordHash,
-        _new: &PasswordHash,
-    ) -> Result<bool, RepositoryError> {
-        Err(broken())
+#[tokio::test]
+async fn the_emailed_link_verifies_the_email_once() {
+    let app = TestApp::new();
+    let cookie = app.signed_in("alice").await;
+    let token = app.emailed_token("alice", LinkPurpose::VerifyEmail).await;
+
+    // No session needed: the link may be opened on another device.
+    let response = app
+        .post("/api/email/verify", json!({ "token": token }), None)
+        .await;
+
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert_eq!(response.body, serde_json::Value::Null);
+    let me = app.get("/api/me", Some(&cookie)).await;
+    assert_eq!(me.body["email_verified"], json!(true));
+
+    let again = app
+        .post("/api/email/verify", json!({ "token": token }), None)
+        .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.body, json!({ "error": INVALID_LINK }));
+}
+
+#[tokio::test]
+async fn an_unknown_verification_token_is_refused() {
+    let app = TestApp::new();
+
+    for token in [
+        "",
+        "not-a-token",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ] {
+        let response = app
+            .post("/api/email/verify", json!({ "token": token }), None)
+            .await;
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{token}");
+        assert_eq!(response.body, json!({ "error": INVALID_LINK }));
     }
 }
 
 #[tokio::test]
+async fn a_new_verification_email_can_be_requested_five_times_a_day() {
+    let app = TestApp::new();
+    let mut cookie = app.signed_in("alice").await;
+
+    // The first of the five went out at sign-up.
+    for _ in 1..5 {
+        app.clock.advance(Duration::minutes(1));
+        let response = app
+            .post("/api/me/verification-email", json!({}), Some(&cookie))
+            .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT);
+    }
+    app.deliver_emails().await;
+    assert_eq!(app.mailer.sent().len(), 5);
+
+    app.clock.advance(Duration::minutes(1));
+    let over_limit = app
+        .post("/api/me/verification-email", json!({}), Some(&cookie))
+        .await;
+    assert_eq!(over_limit.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        over_limit.body,
+        json!({ "error": "Too many attempts, try again later" })
+    );
+    // Until the one from sign-up is a day old: 24 hours less the five minutes that passed.
+    assert_eq!(over_limit.header("retry-after"), "86100");
+
+    app.clock.advance(Duration::seconds(86_100));
+    cookie = app.sign_in("alice", PASSWORD).await.cookie();
+    let next_day = app
+        .post("/api/me/verification-email", json!({}), Some(&cookie))
+        .await;
+    assert_eq!(next_day.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_second_verification_email_waits_a_minute() {
+    let app = TestApp::new();
+    let cookie = app.signed_in("alice").await;
+
+    let response = app
+        .post("/api/me/verification-email", json!({}), Some(&cookie))
+        .await;
+
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.header("retry-after"), "60");
+    app.deliver_emails().await;
+    assert_eq!(app.mailer.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_verified_email_needs_no_new_link() {
+    let app = TestApp::new();
+    let cookie = app.signed_in("alice").await;
+    let token = app.emailed_token("alice", LinkPurpose::VerifyEmail).await;
+    app.post("/api/email/verify", json!({ "token": token }), None)
+        .await;
+
+    let response = app
+        .post("/api/me/verification-email", json!({}), Some(&cookie))
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(
+        response.body,
+        json!({ "error": "Email is already verified" })
+    );
+}
+
+#[tokio::test]
+async fn a_new_verification_email_needs_a_session() {
+    let app = TestApp::new();
+
+    let response = app
+        .post("/api/me/verification-email", json!({}), None)
+        .await;
+
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- password reset ----
+
+const RESET_PASSWORD: &str = "a fresh password after a reset";
+
+async fn forgot(app: &TestApp, email: &str) -> common::TestResponse {
+    app.post("/api/password/forgot", json!({ "email": email }), None)
+        .await
+}
+
+#[tokio::test]
+async fn forgot_password_answers_the_same_for_known_and_unknown_emails() {
+    let app = TestApp::new();
+    app.sign_up("alice").await;
+
+    let known = forgot(&app, "Alice@Example.com").await;
+    let unknown = forgot(&app, "nobody@example.com").await;
+
+    for response in [&known, &unknown] {
+        assert_eq!(response.status, StatusCode::ACCEPTED);
+        assert_eq!(response.body, serde_json::Value::Null);
+    }
+    app.deliver_emails().await;
+    let resets: Vec<_> = app
+        .mailer
+        .sent()
+        .into_iter()
+        .filter(|sent| sent.purpose == LinkPurpose::ResetPassword)
+        .collect();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0].to, "alice@example.com");
+}
+
+#[tokio::test]
+async fn forgot_password_rejects_a_malformed_email() {
+    let app = TestApp::new();
+
+    let response = forgot(&app, "not an email").await;
+
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.body,
+        json!({ "error": "email address is not valid" })
+    );
+}
+
+#[tokio::test]
+async fn a_reset_sets_the_password_and_ends_every_session() {
+    let app = TestApp::new();
+    let cookie = app.signed_in("alice").await;
+    forgot(&app, "alice@example.com").await;
+    let token = app.emailed_token("alice", LinkPurpose::ResetPassword).await;
+
+    let response = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": token, "new_password": RESET_PASSWORD }),
+            None,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert!(response.headers.get("set-cookie").is_none());
+    assert_eq!(
+        app.get("/api/me", Some(&cookie)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.sign_in("alice", PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let signed_in = app.sign_in("alice", RESET_PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK);
+    // The link reached the mailbox, so the address is verified too.
+    assert_eq!(signed_in.body["email_verified"], json!(true));
+
+    let again = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": token, "new_password": "one more long passphrase" }),
+            None,
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.body, json!({ "error": INVALID_LINK }));
+}
+
+#[tokio::test]
+async fn a_reset_rejects_a_weak_password_and_keeps_the_link() {
+    let app = TestApp::new();
+    app.sign_up("alice").await;
+    forgot(&app, "alice@example.com").await;
+    let token = app.emailed_token("alice", LinkPurpose::ResetPassword).await;
+
+    let weak = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": token, "new_password": "short" }),
+            None,
+        )
+        .await;
+    let retry = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": token, "new_password": RESET_PASSWORD }),
+            None,
+        )
+        .await;
+
+    assert_eq!(weak.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        weak.body,
+        json!({ "error": "password must be 15 to 128 characters long" })
+    );
+    assert_eq!(retry.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_reset_with_an_unknown_token_is_refused() {
+    let app = TestApp::new();
+
+    let response = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": "not-a-token", "new_password": RESET_PASSWORD }),
+            None,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.body, json!({ "error": INVALID_LINK }));
+}
+
+#[tokio::test]
+async fn a_blocked_account_cannot_be_reset() {
+    let app = TestApp::new();
+    app.sign_up("alice").await;
+    forgot(&app, "alice@example.com").await;
+    let token = app.emailed_token("alice", LinkPurpose::ResetPassword).await;
+    app.block("alice");
+
+    let response = app
+        .post(
+            "/api/password/reset",
+            json!({ "token": token, "new_password": RESET_PASSWORD }),
+            None,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(response.body, json!({ "error": "Account is blocked" }));
+}
+
+// ---- request bodies ----
+
+#[tokio::test]
+async fn a_body_that_cannot_be_read_gets_a_json_error() {
+    let app = TestApp::new();
+    let json_type = Some("application/json");
+
+    for (content_type, body, status, error) in [
+        (
+            json_type,
+            r#"{"login": "alice", "password": "hunter2-hunter2"#,
+            StatusCode::BAD_REQUEST,
+            "Request body is not valid JSON",
+        ),
+        (
+            json_type,
+            r#"{"login": "alice", "password": 12345678}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Request body has a missing field or a field of the wrong type",
+        ),
+        (
+            None,
+            r#"{"login": "alice", "password": "hunter2-hunter2"}"#,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Request body must be application/json",
+        ),
+    ] {
+        let mut request = common::request("POST", "/api/signin", None, Body::from(body));
+        if let Some(content_type) = content_type {
+            let value = content_type.parse().unwrap();
+            request.headers_mut().insert("content-type", value);
+        }
+        let response = app.send(request).await;
+
+        assert_eq!(response.status, status, "{body}");
+        // The whole answer: nothing of the body, which holds a password, is repeated.
+        assert_eq!(response.body, json!({ "error": error }));
+    }
+}
+
+// ---- failures ----
+
+#[tokio::test]
 async fn database_errors_are_not_shown_to_clients() {
-    let app = TestApp::with(Settings {
-        users: Some(Arc::new(BrokenUsers)),
-        ..Settings::default()
-    });
+    let app = TestApp::new();
+    app.store.break_down("connection refused by 10.0.0.5:5432");
 
-    let signup = app.sign_up("alice").await;
-    let signin = app.sign_in("alice", PASSWORD).await;
-
-    for response in [signup, signin] {
+    for response in [
+        app.sign_up("alice").await,
+        app.sign_in("alice", PASSWORD).await,
+    ] {
         assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(response.body, json!({ "error": "Internal server error" }));
     }
+}
+
+#[tokio::test]
+async fn forgot_password_does_not_wait_for_the_work_it_starts() {
+    let app = TestApp::new();
+    app.store.break_down("connection refused by 10.0.0.5:5432");
+
+    // The answer cannot depend on what the database says about the address: it is not asked yet.
+    let response = forgot(&app, "alice@example.com").await;
+
+    assert_eq!(response.status, StatusCode::ACCEPTED);
 }

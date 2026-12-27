@@ -1,29 +1,28 @@
-//! A router wired like `main.rs`, but with in-memory repositories and a cheap Argon2 cost.
+//! The router of `main.rs`, with the in-memory store, a cheap Argon2 cost and a clock that the tests
+//! move.
 
 #![expect(
     clippy::unwrap_used,
     reason = "test support: a failed unwrap fails the test that caused it"
 )]
 
-use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use rewardio_api::auth::cookie::SessionCookie;
 use rewardio_api::security::client_ip::ClientIp;
-use rewardio_api::security::rate_limit::RateLimiter;
-use rewardio_api::{App, AppState};
-use rewardio_core::{
-    AuthServiceImpl, LockoutPolicy, Message, MessageService, RepositoryError, SessionPolicy,
-    SystemClock, UserRepository,
+use rewardio_api::security::rate_limit::RateLimit;
+use rewardio_api::{AppState, app};
+use rewardio_core::auth::{
+    AuthAdapters, AuthPolicies, AuthService, LinkPurpose, SessionPolicy, UserStatus,
 };
-use rewardio_infra::memory::{
-    InMemoryLoginAttemptRepository, InMemorySessionRepository, InMemoryUserRepository,
-};
-use rewardio_infra::{Argon2Hasher, HashCost, Pepper};
+use rewardio_infra::auth::{Argon2Hasher, HashCost, Pepper};
+use rewardio_testing::{ManualClock, MemoryAuthStore, RecordingMailer};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use time::OffsetDateTime;
+use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 pub const PASSWORD: &str = "correct horse battery staple";
@@ -36,9 +35,8 @@ pub struct Settings {
     pub cookie_secure: bool,
     pub requests_per_minute: u32,
     pub trusted_proxy_hops: usize,
-    /// Replaces the in-memory user repository, e.g. with one that fails.
-    pub users: Option<Arc<dyn UserRepository>>,
-    pub message_service: Option<Arc<dyn MessageService>>,
+    /// The built site to serve next to the API.
+    pub frontend: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -47,73 +45,87 @@ impl Default for Settings {
             cookie_secure: false,
             requests_per_minute: 1000,
             trusted_proxy_hops: 0,
-            users: None,
-            message_service: None,
+            frontend: None,
         }
-    }
-}
-
-#[derive(Debug)]
-struct StaticMessage;
-
-#[async_trait]
-impl MessageService for StaticMessage {
-    async fn get_hello_message(&self) -> Result<Message, RepositoryError> {
-        Ok(Message {
-            message: "Hello from Axum Workspace!".to_string(),
-        })
     }
 }
 
 pub struct TestApp {
     router: Router,
-    pub users: Arc<InMemoryUserRepository>,
+    auth: Arc<AuthService>,
+    background: TaskTracker,
+    pub store: Arc<MemoryAuthStore>,
+    pub mailer: Arc<RecordingMailer>,
+    pub clock: Arc<ManualClock>,
 }
 
 impl TestApp {
     pub fn new() -> Self {
-        Self::with(Settings::default())
+        Self::with(&Settings::default())
     }
 
-    pub fn with(settings: Settings) -> Self {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let hasher = Argon2Hasher::new(
-            Pepper::parse(PEPPER).unwrap(),
-            None,
-            HashCost {
-                memory_kib: 64,
-                iterations: 1,
-            },
-            4,
-        )
-        .unwrap();
-        let auth_service = AuthServiceImpl {
-            users: settings
-                .users
-                .unwrap_or_else(|| Arc::clone(&users) as Arc<dyn UserRepository>),
-            sessions: Arc::new(InMemorySessionRepository::default()),
-            login_attempts: Arc::new(InMemoryLoginAttemptRepository::default()),
-            hasher: Arc::new(hasher),
-            clock: Arc::new(SystemClock),
-            session_policy: SessionPolicy::from_secs(1800, 43_200).unwrap(),
-            lockout_policy: LockoutPolicy::DEFAULT,
+    pub fn with(settings: &Settings) -> Self {
+        let store = Arc::new(MemoryAuthStore::default());
+        let mailer = Arc::new(RecordingMailer::default());
+        let clock = Arc::new(ManualClock::starting_at(
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        ));
+        let cost = HashCost {
+            memory_kib: 64,
+            iterations: 1,
         };
+        let hasher = Argon2Hasher::new(Pepper::parse(PEPPER).unwrap(), None, cost, 4).unwrap();
+        let auth = Arc::new(AuthService::new(
+            AuthAdapters {
+                store: Arc::<MemoryAuthStore>::clone(&store),
+                hasher: Arc::new(hasher),
+                mailer: Arc::<RecordingMailer>::clone(&mailer),
+                clock: Arc::<ManualClock>::clone(&clock),
+            },
+            AuthPolicies::new(SessionPolicy::from_secs(1800, 43_200).unwrap()),
+        ));
+        let background = TaskTracker::new();
         let state = AppState {
-            message_service: settings
-                .message_service
-                .unwrap_or_else(|| Arc::new(StaticMessage)),
-            auth_service: Arc::new(auth_service),
+            auth: Arc::clone(&auth),
             session_cookie: SessionCookie::new(settings.cookie_secure, SESSION_SECS),
-            password_rate_limit: Arc::new(RateLimiter::new(
+            auth_rate_limit: RateLimit::per_minute(
                 settings.requests_per_minute,
-                Duration::from_mins(1),
-            )),
-            client_ip: ClientIp::new(settings.trusted_proxy_hops),
+                ClientIp::new(settings.trusted_proxy_hops),
+            ),
+            background: background.clone(),
         };
         Self {
-            router: App::router_from_state(state),
-            users,
+            router: app::router(state, settings.frontend.as_deref()),
+            auth,
+            background,
+            store,
+            mailer,
+            clock,
         }
+    }
+
+    /// Finishes what the requests left to do in the background and sends the queued emails.
+    pub async fn deliver_emails(&self) {
+        self.background.close();
+        self.background.wait().await;
+        self.background.reopen();
+        while self.auth.deliver_next_email().await.unwrap() {}
+    }
+
+    /// The token of the last email for `purpose` to `<login>@example.com`.
+    pub async fn emailed_token(&self, login: &str, purpose: LinkPurpose) -> String {
+        self.deliver_emails().await;
+        self.mailer
+            .last(&format!("{login}@example.com"), purpose)
+            .unwrap_or_else(|| panic!("no {purpose:?} email for {login}"))
+            .token
+    }
+
+    /// Blocks the account, as an administrator would.
+    pub fn block(&self, login: &str) {
+        let id = self.store.account(login).unwrap().user.id;
+        self.store
+            .edit_account(id, |account| account.user.status = UserStatus::Blocked);
     }
 
     pub async fn send(&self, request: Request<Body>) -> TestResponse {

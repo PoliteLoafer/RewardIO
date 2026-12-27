@@ -1,36 +1,36 @@
-use crate::error::{error_response, with_retry_after};
-use crate::state::AppState;
+use super::client_ip::ClientIp;
+use crate::http::ApiError;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Requests per minute and client address to the endpoints that check a password.
+/// Requests per minute and client address to the endpoints that check a password or deal with
+/// emailed links.
 ///
 /// A person signs in a few times a day; a script guessing passwords across many accounts
 /// (credential stuffing) is slowed down here, before the per-login lockout.
-pub const PASSWORD_REQUESTS_PER_MINUTE: u32 = 20;
+pub const AUTH_REQUESTS_PER_MINUTE: u32 = 20;
 
-/// Past this many tracked addresses, addresses whose window has ended are dropped.
-const MAX_TRACKED: usize = 100_000;
-
-/// Counts requests per client address in fixed windows. It lives in memory: each backend
-/// instance counts on its own, and a restart starts from zero.
+/// Counts requests per client address in fixed windows, the same for every client.
+///
+/// The counts live in memory: each backend instance counts on its own, and a restart starts from
+/// zero.
 #[derive(Debug)]
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
-    windows: Mutex<HashMap<IpAddr, Window>>,
+    current: Mutex<Option<Window>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Window {
     started: Instant,
-    count: u32,
+    counts: HashMap<IpAddr, u32>,
 }
 
 impl RateLimiter {
@@ -39,7 +39,7 @@ impl RateLimiter {
         Self {
             limit,
             window,
-            windows: Mutex::new(HashMap::new()),
+            current: Mutex::new(None),
         }
     }
 
@@ -47,29 +47,32 @@ impl RateLimiter {
     ///
     /// # Errors
     ///
-    /// Returns the time until the client's window ends when the limit is reached.
+    /// Returns the time until the window ends when the limit is reached.
     pub fn check(&self, client: IpAddr, now: Instant) -> Result<(), Duration> {
-        // The map stays consistent even if a thread panicked while holding the lock.
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        if windows.len() >= MAX_TRACKED {
-            windows.retain(|_, window| now.duration_since(window.started) < self.window);
-        }
+        // The counts stay consistent even if a thread panicked while holding the lock.
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
 
-        let window = windows.entry(bucket(client)).or_insert(Window {
-            started: now,
-            count: 0,
-        });
-        let elapsed = now.duration_since(window.started);
-        if elapsed >= self.window {
-            *window = Window {
+        let elapsed = |window: &Window| now.duration_since(window.started);
+        // A new window drops all the counts at once, so the map never holds more addresses than
+        // sent requests within one window, and no request pays for a clean-up.
+        let window = match current.take() {
+            Some(window) if elapsed(&window) < self.window => window,
+            _ => Window {
                 started: now,
-                count: 0,
-            };
+                counts: HashMap::new(),
+            },
+        };
+        let remaining = self.window.saturating_sub(elapsed(&window));
+        let count = current
+            .insert(window)
+            .counts
+            .entry(bucket(client))
+            .or_insert(0);
+
+        if *count >= self.limit {
+            return Err(remaining);
         }
-        if window.count >= self.limit {
-            return Err(self.window.saturating_sub(elapsed));
-        }
-        window.count += 1;
+        *count += 1;
         Ok(())
     }
 }
@@ -87,28 +90,49 @@ fn bucket(address: IpAddr) -> IpAddr {
     }
 }
 
-/// Middleware for the password routes: answers 429 with `Retry-After` over the limit.
-pub async fn limit_password_requests(
-    State(state): State<AppState>,
+/// A budget of requests per client. Routes that share a value share the budget.
+#[derive(Clone, Debug)]
+pub struct RateLimit {
+    limiter: Arc<RateLimiter>,
+    client_ip: ClientIp,
+}
+
+impl RateLimit {
+    #[must_use]
+    pub fn per_minute(limit: u32, client_ip: ClientIp) -> Self {
+        Self {
+            limiter: Arc::new(RateLimiter::new(limit, Duration::from_mins(1))),
+            client_ip,
+        }
+    }
+}
+
+/// Middleware that lets a client through up to its limit.
+///
+/// # Errors
+///
+/// Answers 429 with `Retry-After` over the limit.
+pub async fn limit_requests(
+    State(limit): State<RateLimit>,
     request: Request,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip());
-    let client = state.client_ip.resolve(peer, request.headers());
+    let client = limit.client_ip.resolve(peer, request.headers());
 
-    match state.password_rate_limit.check(client, Instant::now()) {
-        Ok(()) => next.run(request).await,
+    match limit.limiter.check(client, Instant::now()) {
+        Ok(()) => Ok(next.run(request).await),
         Err(retry_after) => {
-            tracing::warn!(client = %client, "password request rate limit reached");
-            let response = error_response(
+            tracing::warn!(client = %client, "request rate limit reached");
+            let error = ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests, try again later",
             );
             // Rounded up, so a client that waits as told is let through.
-            with_retry_after(response, retry_after.as_secs() + 1)
+            Err(error.with_retry_after(retry_after.as_secs() + 1))
         }
     }
 }

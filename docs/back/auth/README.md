@@ -5,7 +5,6 @@ The code is the source of truth: when it changes, these documents change with it
 
 | Document | What it covers |
 | --- | --- |
-| [classes.md](classes.md) | Class diagrams: the types in each crate and how they depend on each other |
 | [behavior.md](behavior.md) | Sequence and state diagrams: what each request does step by step, how a session and a login lockout change state, and what happens when something fails |
 | [data.md](data.md) | Data diagrams: the tables, what is stored where, how long it is kept, and what a leak of each store exposes |
 | [api.md](api.md) | The HTTP API for the frontend: endpoints, bodies, status codes, the cookie and error handling |
@@ -24,8 +23,12 @@ The code is the source of truth: when it changes, these documents change with it
   client IP** (a counter in memory).
 - **Emailed links** verify the address and reset a forgotten password. A link carries a random
   token, works once and expires (24 h to verify, 1 h to reset); PostgreSQL keeps only its
-  SHA-256. A user gets at most one email a minute and five a day of each kind. In development
-  every email goes to Mailpit (http://localhost:8025), not to a real mailbox.
+  SHA-256. The emails wait in a **queue in PostgreSQL** and are sent in the background, with
+  retries, so they survive an outage of the mail server and a restart. A user gets at most one of
+  each kind a minute, and five verification emails a day or three reset emails an hour. In
+  development every email goes to Mailpit (http://localhost:8025), not to a real mailbox.
+- **What must happen together is one transaction**: a password change or reset, for example, sets
+  the password, ends the sessions and cancels the links, or does nothing.
 - An unverified email restricts nothing yet. A password reset verifies the email too, and ends
   every session.
 - Not implemented: changing the email, two-factor authentication, sign-in through Google or
@@ -35,24 +38,26 @@ The code is the source of truth: when it changes, these documents change with it
 ```mermaid
 flowchart LR
     browser["Browser<br/>(React app)"]
-    proxy["Vite dev server<br/>proxies /api"]
+    proxy["Vite dev server<br/>proxies /api<br/>(development only)"]
     subgraph api["crate api (HTTP)"]
         layers["Middleware<br/>cross-site check, per-IP limit,<br/>body limit, timeout"]
         handlers["Auth handlers<br/>AuthUser, SessionCookie"]
+        background["Background tasks<br/>send emails, purge"]
     end
     subgraph core["crate core (rules)"]
-        service["AuthServiceImpl"]
+        service["AuthService"]
     end
     subgraph infra["crate infra (adapters)"]
-        repos["PostgreSQL repositories"]
+        repos["PostgresAuthStore"]
         hasher["Argon2Hasher"]
-        mailer["SmtpMailer<br/>queue + delivery task"]
+        mailer["SmtpMailer"]
     end
-    db[("PostgreSQL<br/>users, sessions,<br/>login_attempts, email_links")]
+    db[("PostgreSQL<br/>users, sessions, login_attempts,<br/>email_outbox, email_links")]
     env[/"Environment<br/>PASSWORD_PEPPER, SMTP_URL"/]
     smtp[("SMTP server<br/>Mailpit in development")]
 
     browser -- "JSON + session cookie" --> proxy --> layers --> handlers --> service
+    background --> service
     service --> repos --> db
     service --> hasher
     service --> mailer --> smtp
@@ -62,45 +67,46 @@ flowchart LR
 
 ## Where the code is
 
+Each crate keeps the feature in one `auth` directory.
+
 | Crate | Path | What it holds |
 | --- | --- | --- |
-| `core` | `crates/core/src/services/auth.rs` | `AuthService` and `AuthServiceImpl`: every auth use case |
-| | `crates/core/src/domain/user.rs`, `password.rs`, `token.rs`, `session.rs`, `login_attempts.rs`, `email_link.rs` | Value types and rules: validation, tokens, session timeouts, lockout policy, email link lifetimes and limits |
-| | `crates/core/src/repositories/` | Storage traits: `UserRepository`, `SessionRepository`, `LoginAttemptRepository`, `EmailLinkRepository` |
-| | `crates/core/src/services/password_hasher.rs`, `mailer.rs`, `clock.rs` | `PasswordHasher`, `Mailer` and `Clock` traits |
-| | `crates/core/src/errors.rs` | `AuthError`, `HashError`, `RepositoryError` (`MailError` is in `mailer.rs`) |
-| `infra` | `crates/infra/src/password_hasher.rs` | `Argon2Hasher`, `Pepper`, `HashCost` |
-| | `crates/infra/src/mailer.rs` | `SmtpMailer`, `MailSettings`: the email texts and SMTP delivery |
-| | `crates/infra/src/user_repository.rs`, `session_repository.rs`, `login_attempt_repository.rs`, `email_link_repository.rs` | PostgreSQL implementations |
-| | `crates/infra/src/memory.rs` | In-memory implementations and `RecordingMailer` for the API tests (`memory` feature) |
-| `api` | `crates/api/src/auth/` | Handlers, DTOs, the `AuthUser` extractor, `SessionCookie` |
+| `core` | `crates/core/src/auth/service/` | `AuthService`: every auth use case, in `sign_up.rs`, `sessions.rs`, `passwords.rs` and `emails.rs` |
+| | `account.rs`, `password.rs`, `session.rs`, `token.rs`, `lockout.rs`, `email.rs` in `crates/core/src/auth/` | Value types that are valid once made (`Login`, `Email`, `DisplayName`, `NewPassword`) and the rules: timeouts, lockout, email limits and retries. Also the `PasswordHasher` and `Mailer` traits |
+| | `crates/core/src/auth/store.rs` | The storage traits. Their methods follow the use cases, so each is one transaction |
+| | `crates/core/src/auth/error.rs`, `crates/core/src/error.rs` | `AuthError`, `HashError`; `StoreError`, `InvalidInput` |
+| `infra` | `crates/infra/src/auth/` | `PostgresAuthStore` (`accounts.rs`, `sessions.rs`, `login_attempts.rs`, `emails.rs`, `rows.rs`), `Argon2Hasher` and `Pepper` (`argon2.rs`), `SmtpMailer` and the email texts (`smtp.rs`) |
+| `testing` | `crates/testing/src/` | `MemoryAuthStore`, `FakeHasher`, `RecordingMailer`, `ManualClock`, and the contract tests for storage (`contract.rs`). Only tests depend on it |
+| `api` | `crates/api/src/auth/` | Routes, handlers, DTOs, the status of each error, the `AuthUser` extractor, `SessionCookie` |
 | | `crates/api/src/security/` | Cross-site write check, per-IP rate limit, `ClientIp` |
-| | `crates/api/src/app.rs` | Routes and the layers around them |
-| | `crates/api/src/main.rs` | Wiring, startup checks, the purge task |
-| | `crates/api/migrations/20261219074516_auth_sessions_and_lockout.up.sql`, `20261222201037_email_verification_and_password_reset.up.sql` | The auth schema |
+| | `crates/api/src/http/` | `ApiError` and `JsonBody`, for every feature |
+| | `crates/api/src/app.rs`, `background.rs`, `server.rs`, `main.rs` | The router and its layers; the email and purge tasks; listening and shutdown; wiring and startup checks |
+| | `crates/api/migrations/` | The schema; [data.md](data.md) lists the auth migrations |
+| Frontend | `frontend/src/features/auth/` | The pages, the session state and the API calls |
 
 ## Limits and timings
 
 | What | Value | Defined in |
 | --- | --- | --- |
 | Login | 3 to 32 characters of `a-z 0-9 . _ -`, starting with a letter or digit; trimmed and lower-cased | `LOGIN_MIN_CHARS`, `LOGIN_MAX_CHARS` |
-| Email | Up to 254 characters, `local@domain.tld` shape; trimmed and lower-cased | `EMAIL_MAX_CHARS` |
+| Email | Up to 254 ASCII characters, `name@domain.tld` without quotes, brackets or spaces; trimmed and lower-cased | `Email::parse` |
 | Name | 1 to 100 characters, no control characters; trimmed | `NAME_MAX_CHARS` |
 | New password | 15 to 128 characters, not equal to the login or email; no composition rules | `PASSWORD_MIN_CHARS`, `PASSWORD_MAX_CHARS` |
 | Password hash | Argon2id, 64 MiB, 3 passes, 1 lane, with a pepper | `HashCost::RECOMMENDED` |
 | Hashing at once | One per CPU; a request waits up to 5 s for a slot, then gets 503 | `main.rs`, `SLOT_WAIT` |
 | Session and link token | 32 random bytes from the OS, 43 characters in the cookie or link | `TOKEN_BYTES` |
-| Session lifetime | Ends after 30 min without requests or 12 h after sign-in | `SESSION_*_TIMEOUT_SECS` |
+| Session lifetime | Ends after 30 min without requests or 12 h after sign-in; at most a year | `SESSION_*_TIMEOUT_SECS` |
 | Session activity | `last_seen_at` is written at most once a minute | `TOUCH_INTERVAL` |
-| Lockout per login | 5 attempts, then 30 s, doubling up to 15 min | `LockoutPolicy::DEFAULT` |
+| Lockout per login | 5 failed attempts, then 30 s, doubling up to 15 min | `LockoutPolicy::DEFAULT` |
 | Failed attempts kept | Until a successful sign-in, or 1 day after the last attempt | `FORGET_ATTEMPTS_AFTER` |
-| Per-IP limit | 20 requests a minute to sign-up, sign-in, password change, email verification, new verification email, forgot password and password reset together | `PASSWORD_REQUESTS_PER_MINUTE` |
+| Per-IP limit | 20 requests a minute to sign-up, sign-in, password change, email verification, new verification email, forgot password and password reset together | `AUTH_REQUESTS_PER_MINUTE` |
 | Link lifetime | 24 h to verify an email, 1 h to reset a password; each works once | `LinkPurpose::lifetime` |
-| Emails per user | Of each kind: one a minute, five a day | `EmailLinkPolicy::DEFAULT` |
-| Mail queue | 100 emails waiting; past that, new ones are dropped; 10 s per delivery | `QUEUE_CAPACITY`, `SMTP_TIMEOUT` |
+| Emails per user | One of each kind a minute; five verification emails in 24 h, three reset emails in 1 h. Undelivered ones do not count | `EmailLimits::DEFAULT` |
+| Email delivery | The queue is checked every 2 s. A delivery may take 20 s; one that fails is tried again after 1, 2, 4, 8 and 16 min | `EMAIL_POLL_INTERVAL`, `DELIVERY_TIMEOUT`, `DeliveryPolicy::DEFAULT` |
 | Request body | 16 KiB at most | `MAX_BODY_BYTES` |
 | Request time | 15 s at most, then 503 | `REQUEST_TIMEOUT` |
-| Cleanup | Expired sessions, stale attempts and email links older than a day are deleted every 10 min | `PURGE_INTERVAL` |
+| Cleanup | Expired sessions and links, stale attempts and emails older than a day are deleted every 10 min | `PURGE_INTERVAL` |
+| Shutdown | Requests in flight finish, then background work gets 5 s | `SHUTDOWN_GRACE` |
 
 ## Settings
 
@@ -114,10 +120,11 @@ list is in `.env.example`.
 | `AUTH_COOKIE_SECURE` | `true` | `true`: cookie `__Host-rewardio_session` with `Secure`. `false`: `rewardio_session` without it, only for local plain HTTP that the browser refuses secure cookies on |
 | `SESSION_IDLE_TIMEOUT_SECS` | `1800` | Idle timeout; must not exceed the absolute one |
 | `SESSION_ABSOLUTE_TIMEOUT_SECS` | `43200` | Absolute timeout; also the cookie's `Max-Age` |
-| `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies in front of the backend that append to `X-Forwarded-For`. With `0` the header is ignored |
+| `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies in front of the backend that append to `X-Forwarded-For`. With `0` the header is ignored. Behind a proxy it must be set, or all clients share one per-IP budget |
 | `SMTP_URL` | `smtp://localhost:1025` (Mailpit); Docker Compose sets `smtp://mailpit:1025` | Where emails go out. Plain `smtp://` only for a local catcher (the server warns at startup); for a real service `smtps://user:password@host:465` or `smtp://user:password@host:587?tls=required`. Holds a secret |
 | `MAIL_FROM` | `RewardIO <no-reply@rewardio.localhost>` | The sender. Its domain needs SPF, DKIM and DMARC records, or the emails land in spam |
 | `PUBLIC_URL` | `http://localhost:5173` | The site the links open (`/verify-email`, `/reset-password`). Never taken from a request |
+| `FRONTEND_DIR` | empty; the Docker image sets its own copy | The built site to serve next to the API. Empty: only the API, and the Vite dev server serves the site |
 
 ## Operations
 
@@ -138,13 +145,34 @@ DELETE FROM login_attempts WHERE login_key = 'alice';
 DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = 'alice');
 -- Mark an email as verified by hand.
 UPDATE users SET email_verified_at = now() WHERE login = 'alice';
--- Let a user get emails again before the limit frees up (also cancels their unused links).
-DELETE FROM email_links WHERE user_id = (SELECT id FROM users WHERE login = 'alice');
+-- Let a user get emails again before the limit frees up (drops the ones not sent yet).
+DELETE FROM email_outbox WHERE user_id = (SELECT id FROM users WHERE login = 'alice');
+-- Emails that are waiting or were given up. A growing number means a problem with SMTP_URL; the
+-- log has the reason ("email not sent").
+SELECT status, purpose, count(*), max(attempts) FROM email_outbox
+WHERE status IN ('pending', 'failed') GROUP BY status, purpose;
 ```
 
 **Going to production with email.** Point `SMTP_URL` at a mail service with TLS, set
 `MAIL_FROM` to an address on your domain with SPF, DKIM and DMARC records, and set `PUBLIC_URL`
 to the site's real `https://` address. Until then, nothing reaches a real mailbox.
+
+> **To fix before real emails can go out:** `docker-compose.yml` sets
+> `REWARDIO__SMTP_URL=smtp://mailpit:1025`, which overrides `SMTP_URL` from `.env`, so under Docker
+> Compose every email ends up in Mailpit whatever `.env` says. Let `.env` override it, and keep
+> Mailpit as the default for development:
+>
+> ```yaml
+> - REWARDIO__SMTP_URL=${REWARDIO__SMTP_URL:-smtp://mailpit:1025}
+> ```
+>
+> Then set `REWARDIO__SMTP_URL` in `.env`, not in a committed file: it holds the mail password.
+
+**Going to production behind a reverse proxy.** The proxy terminates TLS and must pass the `Host`
+header it received: the cross-site check compares it with `Origin`, and refuses every write if the
+proxy replaces it. It must append the client's address to `X-Forwarded-For`, and
+`TRUSTED_PROXY_HOPS` must say how many such proxies there are. The backend's image serves the site
+itself, so the proxy needs only this one upstream.
 
 **Rotating the pepper.** Move the current value to `PASSWORD_PEPPER_PREVIOUS`, set
 `PASSWORD_PEPPER` to a new value with a new id (`v2:…`) and restart. Each user's hash is
@@ -160,9 +188,14 @@ password by email. Back it up apart from the database.
 
 | Level | File | What it checks |
 | --- | --- | --- |
-| Domain | Unit tests in `crates/core/src/domain/*.rs` | Validation, token format, session timeouts, lockout and email limit arithmetic |
-| Service | `crates/core/tests/auth_tests.rs` | Every use case of `AuthServiceImpl`, with in-memory fakes, a fake hasher and a `ManualClock` |
-| Hasher | Unit tests in `crates/infra/src/password_hasher.rs` | Argon2id format, pepper, rotation, rehash, errors |
-| Mailer | Unit tests in `crates/infra/src/mailer.rs` | Email texts and links, settings checks, the composed message; no SMTP server |
-| PostgreSQL | `crates/infra/tests/postgres_tests.rs` | The SQL of the four repositories, including concurrent lockout counting and the concurrent email limit; runs only with `REWARDIO_TEST_DATABASE_URL` |
-| HTTP | `crates/api/tests/auth_tests.rs`, `security_tests.rs` | Status codes, bodies, cookies, headers, cross-site and rate limits through the real router |
+| Domain | Unit tests in `crates/core/src/auth/*.rs` | Validation, token format, session timeouts, lockout, email limits and retries |
+| Service | `crates/core/tests/auth_tests.rs` | Every use case of `AuthService`, with `MemoryAuthStore`, `FakeHasher` and `ManualClock` |
+| Storage | `crates/testing/src/contract.rs` | What every implementation of the storage traits must do, concurrent requests included. Runs on `MemoryAuthStore` (`crates/testing/tests/memory_store.rs`) and on PostgreSQL (`crates/infra/tests/postgres_store.rs`), so the fake that the other tests use behaves like the real one. The PostgreSQL run is `ignored` without a server; see `README.md` |
+| Hasher | Unit tests in `crates/infra/src/auth/argon2.rs` | Argon2id format, pepper, rotation, rehash, errors |
+| Mailer | Unit tests in `crates/infra/src/auth/smtp.rs` | Email texts and links, settings checks, the composed message, a server that rejects or never answers |
+| HTTP | `crates/api/tests/auth_tests.rs`, `security_tests.rs`, `routing_tests.rs` | Status codes, bodies, cookies, headers, cross-site and rate limits, unknown routes and the served site, through the real router |
+| Background | `crates/api/tests/background_tests.rs` | Sending, purging and shutdown |
+| Frontend | `frontend/src/features/auth/auth.test.tsx`, `frontend/src/shared/api.test.ts` | Every page against a fake API, including how the link pages treat the token |
+
+A new storage method gets its contract test in `contract.rs`; adding the name to the list in
+`store_contract!` runs it on both implementations.

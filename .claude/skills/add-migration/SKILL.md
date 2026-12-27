@@ -31,7 +31,7 @@ real database, so prove both before calling the work done. `.claude/rules/databa
 - Follow the existing files: plain PostgreSQL, `IF NOT EXISTS` / `IF EXISTS` on create and drop,
   constraints declared with the table (like the `CHECK (role IN ...)` on `users`).
 - If the change affects values that Rust maps (user roles, for example), change the mapping in
-  the `infra` repository in the same change (`role_from_db`, `role_to_db`).
+  `infra` in the same change (`auth/rows.rs`).
 
 ## 3. Prove it on a throwaway database
 
@@ -56,10 +56,9 @@ run, and give the command so the user can run it.
 
 ## 4. Finish
 
-- Code that reads or writes the changed tables: the PostgreSQL repository in `infra`, its
-  in-memory twin in `infra/src/memory.rs` (the API tests use it), and
-  `crates/infra/tests/postgres_tests.rs`, which runs against a database when
-  `REWARDIO_TEST_DATABASE_URL` is set.
+- Code that reads or writes the changed tables: the PostgreSQL store in `infra`, its in-memory twin
+  in `crates/testing/src/store.rs`, and the contract tests in `crates/testing/src/contract.rs`,
+  which `crates/infra/tests/postgres_store.rs` runs on PostgreSQL (see `README.md`).
 - `cargo build -p rewardio-api` (embeds the new files), then fmt, clippy and the workspace tests.
 - Add the migration's name to the "Current migrations" list in `README.md`. What it changes
   and what its down file loses go in the feature's docs (for auth, `docs/back/auth/data.md`),

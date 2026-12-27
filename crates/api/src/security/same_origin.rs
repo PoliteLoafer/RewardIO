@@ -1,4 +1,4 @@
-use crate::error::error_response;
+use crate::http::ApiError;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
@@ -12,12 +12,22 @@ use axum::response::Response;
 /// Browsers say where a request comes from in `Sec-Fetch-Site` (Fetch Metadata, in every current
 /// browser); older ones send `Origin`, compared with `Host`. Clients that are not browsers send
 /// neither and are not affected: forgery needs a victim's browser.
-pub async fn reject_cross_site_writes(request: Request, next: Next) -> Response {
+///
+/// Browsers leave `Sec-Fetch-Site` out over plain HTTP (except on localhost), so a proxy in front of
+/// the server has to pass the `Host` it received on, not its own upstream's.
+///
+/// # Errors
+///
+/// Answers 403 to a write from another site.
+pub async fn reject_cross_site_writes(request: Request, next: Next) -> Result<Response, ApiError> {
     if request.method().is_safe() || is_same_origin(request.headers()) {
-        next.run(request).await
+        Ok(next.run(request).await)
     } else {
         tracing::warn!(method = %request.method(), path = request.uri().path(), "cross-site request rejected");
-        error_response(StatusCode::FORBIDDEN, "Cross-site request rejected")
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Cross-site request rejected",
+        ))
     }
 }
 

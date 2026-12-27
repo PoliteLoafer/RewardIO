@@ -1,23 +1,11 @@
-pub mod domain;
-pub mod errors;
-pub mod repositories;
-pub mod services;
+//! The domain of RewardIO: what the application knows and decides, without SQL, HTTP or a runtime.
+//!
+//! Each feature is a module with its own types, rules, errors, storage traits and service; what
+//! several features share is at the root.
 
-pub use domain::email_link::*;
-pub use domain::hello::*;
-pub use domain::login_attempts::*;
-pub use domain::password::*;
-pub use domain::session::*;
-pub use domain::token::*;
-pub use domain::user::*;
-pub use errors::*;
-pub use repositories::email_link::*;
-pub use repositories::hello::*;
-pub use repositories::login_attempts::*;
-pub use repositories::session::*;
-pub use repositories::user::*;
-pub use services::auth::*;
-pub use services::clock::*;
-pub use services::hello::*;
-pub use services::mailer::*;
-pub use services::password_hasher::*;
+pub mod auth;
+pub mod clock;
+pub mod error;
+
+pub use clock::{Clock, SystemClock};
+pub use error::{InvalidInput, StoreError};

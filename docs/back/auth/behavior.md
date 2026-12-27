@@ -1,17 +1,18 @@
 # Auth: behavior
 
 What each request does, step by step; how a session and a login lockout change state; what
-happens when something fails. The types named here are in [classes.md](classes.md), the tables
-in [data.md](data.md), and the HTTP contract in [api.md](api.md).
+happens when something fails. The code is listed in [README.md](README.md#where-the-code-is), the
+tables are in [data.md](data.md), and the HTTP contract is in [api.md](api.md).
 
-In the sequence diagrams, `H` is the Axum handler and `S` is `AuthServiceImpl`. An error from
-`S` goes back through `H`, which turns it into a status with `map_auth_error`. A `break` box ends
-the request.
+In the sequence diagrams, `H` is the Axum handler, `S` is `AuthService` and `DB` is
+`PostgresAuthStore`. A box marked "one transaction" happens as a whole or not at all. An error from
+`S` goes back through `H`, which turns it into a status (`crates/api/src/auth/error.rs`). A `break`
+box ends the request.
 
 ## The path of a request
 
-Every request passes the same layers (`App::router_from_state` in `crates/api/src/app.rs`)
-before the handler runs.
+Every request passes the same layers (`app::router` in `crates/api/src/app.rs`) before the handler
+runs.
 
 ```mermaid
 flowchart TD
@@ -23,7 +24,7 @@ flowchart TD
     rate -- yes --> r429["429 Too many requests<br/>+ Retry-After"]
     rate -- no --> extract["Handler extractors, in order:<br/>AuthUser (protected routes), then the JSON body"]
     extract -- "no live session" --> r401["401 Unauthorized"]
-    extract -- "body not JSON, wrong shape<br/>or over 16 KiB" --> r4xx["400, 413, 415 or 422<br/>plain-text body from Axum"]
+    extract -- "body not JSON, wrong shape<br/>or over 16 KiB" --> r4xx["400, 413, 415 or 422"]
     extract -- ok --> handler["Handler calls AuthService"]
     handler --> done([JSON response])
 ```
@@ -31,14 +32,19 @@ flowchart TD
 - The cross-site check (`reject_cross_site_writes`) trusts `Sec-Fetch-Site` when the browser
   sends it (`same-origin` and `none` pass), and otherwise compares `Origin` with `Host`. A
   request without either header, such as one from `curl`, passes: forging a request needs a
-  victim's browser, and browsers send them. `GET` is never refused.
-- The per-IP limit (`limit_password_requests`) applies to seven routes: sign-up, sign-in, password
-  change, a new verification email, email verification, forgot password and password reset.
-  They share one budget per client IP. It counts every request, even one that fails later.
-- The whole chain runs under a 15 s timeout (503 with an empty body), and every response,
+  victim's browser, and browsers send them. `GET` is never refused. A proxy must pass on the `Host`
+  it received; the Vite proxy is set up so (`changeOrigin: false`).
+- The per-IP limit (`limit_requests`) applies to seven routes: sign-up, sign-in, password change, a
+  new verification email, email verification, forgot password and password reset. They share one
+  budget per client IP. It counts every request, even one that fails later. An IPv4 address
+  written as IPv6 (`::ffff:203.0.113.7`) counts as the IPv4 one, and IPv6 counts per /64.
+- The whole chain runs under a 15 s timeout (503 `Request took too long`), and every API response,
   errors included, gets `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that
   allows nothing.
+- If `FRONTEND_DIR` is set, every path outside `/api` is the built site: its files, or
+  `index.html` for the pages of the app. The pages get a policy of their own, which lets them load
+  only their own files. An unknown path under `/api` is always a JSON 404.
 
 ## Sign-up
 
@@ -49,33 +55,27 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as signup handler
-    participant S as AuthServiceImpl
+    participant S as AuthService
     participant P as Argon2Hasher
-    participant U as users table
-    participant L as email_links table
-    participant M as SmtpMailer
+    participant DB as PostgreSQL
 
     B->>H: POST /api/signup with login, password, name, email
-    H->>S: sign_up(request)
-    S->>S: trim and lower-case login and email, trim name
-    S->>S: validate login, email, name and the new password
+    H->>H: Login, Email, DisplayName and NewPassword check and normalize the fields
     break a value breaks a rule
-        S-->>H: InvalidInput(message)
         H-->>B: 400 with the message
     end
+    H->>S: sign_up(request)
     S->>P: hash(password)
     P-->>S: Argon2id hash
-    S->>U: INSERT with role user and status active
+    rect rgba(128, 128, 128, 0.15)
+        Note over S,DB: one transaction
+        S->>DB: INSERT user with role user and status active
+        S->>DB: INSERT into email_outbox, a verification email
+    end
     break login or email already taken (unique violation)
-        U-->>S: Conflict
-        S-->>H: AlreadyExists
+        DB-->>S: Conflict
         H-->>B: 409 Login or email is already taken
     end
-    U-->>S: the new user, email not verified
-    S->>L: issue a verification link (token hash, 24 h)
-    S->>M: send_link(email, VerifyEmail, token)
-    Note over S,M: a failure here is logged, and the sign-up still succeeds
-    S-->>H: User
     H-->>B: 201 with the user, no cookie
 ```
 
@@ -85,9 +85,8 @@ sequenceDiagram
   at once cannot both succeed.
 - Sign-up does not sign the user in, and it is not counted by the per-login lockout (only by
   the per-IP limit).
-- The verification email is queued, not sent during the request (see
-  [Sending email](#sending-email)). If it cannot be queued, the account still exists, and the
-  user can ask for another link once signed in.
+- The account and its verification email are stored together, and a background task sends the
+  email (see [Sending email](#sending-email)). There is no account without an email on its way.
 
 ## Sign-in
 
@@ -99,55 +98,49 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as signin handler
-    participant S as AuthServiceImpl
-    participant A as login_attempts table
-    participant U as users table
+    participant S as AuthService
+    participant DB as PostgreSQL
     participant P as Argon2Hasher
-    participant SE as sessions table
 
     B->>H: POST /api/signin with login and password, maybe an old cookie
     H->>S: sign_in(login, password)
-    S->>S: trim and lower-case the login
     break login cannot exist, or password is empty or over 128 characters
-        S-->>H: InvalidCredentials
         H-->>B: 401 Invalid login or password
     end
-    S->>A: admit(login): one transaction, row locked FOR UPDATE
+    S->>DB: admit_attempt(login): one transaction, row locked FOR UPDATE
     break login is locked
-        A-->>S: Locked until T
-        S-->>H: TooManyAttempts
         H-->>B: 429 Too many attempts + Retry-After
     end
-    A-->>S: Allowed, attempt counted
-    S->>U: find_account_by_login(login)
+    Note over S,DB: allowed, and counted before the check
+    S->>DB: find_account_by_login(login)
     alt no such account
         S->>P: verify_dummy(password), the same work as a real check
-        S-->>H: InvalidCredentials
-        H-->>B: 401 Invalid login or password
     else account found
         S->>P: verify(password, stored hash)
-        alt wrong password
-            S-->>H: InvalidCredentials
-            H-->>B: 401 Invalid login or password
-        else right password
-            S->>A: reset(login), deletes the row
-            break account is blocked
-                S-->>H: AccountBlocked
-                H-->>B: 403 Account is blocked
-            end
-            opt hash has an old cost or the previous pepper
-                S->>P: hash(password)
-                S->>U: replace_password_hash, only if unchanged
-            end
-            S->>SE: INSERT session keyed by SHA-256 of a new random token
-            S-->>H: SignedIn with user and token
-            opt request came with a session cookie
-                H->>S: sign_out(old token)
-                S->>SE: delete that older session
-            end
-            H-->>B: 200 with the user + Set-Cookie
-        end
     end
+    break the password could not be checked (busy, or an error)
+        S->>DB: withdraw_attempt(login)
+        H-->>B: 503 or 500
+    end
+    break unknown login or wrong password
+        H-->>B: 401 Invalid login or password
+    end
+    S->>DB: reset_attempts(login)
+    break account is blocked
+        H-->>B: 403 Account is blocked
+    end
+    opt hash has an old cost or the previous pepper
+        S->>P: hash(password)
+        S->>DB: upgrade_password_hash, only if unchanged
+    end
+    S->>DB: open_session, only if password_version is still the one just checked
+    break the password was changed or reset meanwhile
+        H-->>B: 401 Invalid login or password
+    end
+    opt request came with a session cookie
+        H->>S: sign_out(old token)
+    end
+    H-->>B: 200 with the user + Set-Cookie
 ```
 
 - **Unknown login and wrong password look the same**: the same status, the same message, and
@@ -155,6 +148,11 @@ sequenceDiagram
 - **The attempt is counted before the password is checked**, in one transaction with the row
   locked, so parallel guesses cannot slip past the limit. Unknown logins are counted too, so a
   lockout does not reveal whether a login exists.
+- **An attempt that could not check the password is taken back.** A busy server must not lock out
+  people who know their password.
+- **No session survives on an old password.** Checking a password takes a while, and the password
+  may be reset meanwhile. Each new password raises `users.password_version`; the session is stored
+  only if the version is still the one whose hash was checked.
 - **The status is checked after the password**: someone guessing cannot learn that an account is
   blocked.
 - **The old session ends** (session fixation): the session cookie the browser came with is
@@ -174,40 +172,26 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant X as AuthUser extractor
-    participant S as AuthServiceImpl
-    participant SE as sessions table
-    participant U as users table
+    participant S as AuthService
+    participant DB as PostgreSQL
     participant H as handler
 
     B->>X: request with the session cookie
-    break no session cookie
+    break no session cookie, or not 43 characters of base64url
         X-->>B: 401 Unauthorized
     end
     X->>S: authenticate(cookie value)
-    break value is not 43 characters of base64url
-        S-->>X: None
-        X-->>B: 401 Unauthorized
-    end
-    S->>SE: find(SHA-256 of the token)
+    S->>DB: find_session(SHA-256 of the token), with its user
     break no such session
-        S-->>X: None
         X-->>B: 401 Unauthorized
     end
-    break 12 h since sign-in, or 30 min since last_seen_at
-        S->>SE: delete the session
-        S-->>X: None
-        X-->>B: 401 Unauthorized
-    end
-    S->>U: find_by_id(user_id)
-    break user deleted or blocked
-        S->>SE: delete the session
-        S-->>X: None
+    break 12 h since sign-in, 30 min since last_seen_at, or user blocked
+        S->>DB: delete the session
         X-->>B: 401 Unauthorized
     end
     opt last_seen_at is a minute old or more
-        S->>SE: touch, sets last_seen_at to now
+        S->>DB: set last_seen_at to now
     end
-    S-->>X: User
     X->>H: AuthUser(user)
     H-->>B: the handler's response
 ```
@@ -230,48 +214,43 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as change_password handler
-    participant S as AuthServiceImpl
-    participant A as login_attempts table
-    participant U as users table
+    participant S as AuthService
+    participant DB as PostgreSQL
     participant P as Argon2Hasher
-    participant SE as sessions table
 
     B->>H: PUT /api/me/password with current_password and new_password
     Note over H: AuthUser runs first: 401 without a live session
     H->>S: change_password(user, current, new)
     break new password breaks a rule
-        S-->>H: InvalidInput(message)
         H-->>B: 400 with the message
     end
-    S->>A: admit(the user's login)
+    S->>DB: admit_attempt(the user's login)
     break login is locked
-        S-->>H: TooManyAttempts
         H-->>B: 429 + Retry-After
     end
-    S->>U: find_account_by_id
     S->>P: verify(current, stored hash)
+    Note over S,P: if it cannot be checked, the attempt is taken back: 503 or 500
     break current password is wrong (the attempt stays counted)
-        S-->>H: WrongCurrentPassword
         H-->>B: 403 Current password is incorrect
     end
-    S->>A: reset(login)
+    S->>DB: reset_attempts(login)
     S->>P: hash(new)
-    S->>SE: delete every session of the user
-    S->>U: replace_password_hash, only if still the hash just checked
-    break another change was stored first
-        S-->>H: WrongCurrentPassword
-        H-->>B: 403, and this browser is signed out too
+    rect rgba(128, 128, 128, 0.15)
+        Note over S,DB: one transaction
+        S->>DB: set the hash and raise password_version, only if it is the version just checked
+        S->>DB: delete every session of the user
+        S->>DB: cancel their reset emails and delete their reset links
+        S->>DB: INSERT a new session
     end
-    S->>SE: INSERT a new session
-    S-->>H: new token
+    break another change was stored first
+        H-->>B: 403, nothing changed
+    end
     H-->>B: 204 + Set-Cookie with the new token
 ```
 
-- The sessions are deleted **before** the hash is replaced. If a later step fails, the user is
-  signed out everywhere with the old password still valid. The other order could leave a thief's
-  session alive on the new password.
 - The browser that made the change stays signed in with a new token; every other device is
   signed out.
+- An older reset link cannot undo the change.
 
 ## Email verification
 
@@ -284,45 +263,38 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as handler
-    participant S as AuthServiceImpl
-    participant L as email_links table
-    participant U as users table
-    participant M as SmtpMailer
+    participant S as AuthService
+    participant DB as PostgreSQL
 
     B->>H: POST /api/me/verification-email
     Note over H: AuthUser runs first: 401 without a live session
     H->>S: send_verification_email(user)
     break the email is already verified
-        S-->>H: EmailAlreadyVerified
         H-->>B: 409 Email is already verified
     end
-    S->>L: issue: lock the user's row, count their recent links, insert if allowed
-    break one sent in the last minute, or five in the last day
-        S-->>H: TooManyAttempts
+    S->>DB: queue_email: lock the user's row, count their recent emails, insert if allowed
+    break one in the last minute, or five in the last 24 h
         H-->>B: 429 + Retry-After
     end
-    S->>M: send_link(email, VerifyEmail, token)
     H-->>B: 204
 
     Note over B: Later, the user opens the link to the /verify-email page
     B->>H: POST /api/email/verify with the token, no session needed
     H->>S: verify_email(token)
-    S->>L: take: DELETE the row with this hash and purpose, RETURNING it
-    break malformed, unknown, used or expired
-        S-->>H: InvalidLink
+    rect rgba(128, 128, 128, 0.15)
+        Note over S,DB: one transaction
+        S->>DB: lock the link's user, then look the link up
+        S->>DB: set email_verified_at
+        S->>DB: cancel their verification emails and delete their verification links
+    end
+    break malformed, unknown, used, expired, or for another address
         H-->>B: 400 Link is invalid or has expired
     end
-    S->>U: set email_verified_at, only if the user still has the link's address
-    break the user is gone or has another address
-        S-->>H: InvalidLink
-        H-->>B: 400
-    end
-    S->>L: delete the user's other verification links
     H-->>B: 204
 ```
 
-- A link works once: `take` deletes the row in the same statement that reads it, so two
-  requests with the same token cannot both use it.
+- A link works once. Of two requests with the same token, the second waits for the first and then
+  finds the link gone.
 - The link is tied to the address it was sent to, so it proves nothing about another one.
 - Verification needs no session: the link may be opened on a phone while the user is signed in
   on a computer. `/api/me` shows `email_verified: true` from the next request on.
@@ -338,100 +310,129 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as handler
-    participant S as AuthServiceImpl
-    participant U as users table
-    participant L as email_links table
-    participant M as SmtpMailer
+    participant S as AuthService
+    participant DB as PostgreSQL
     participant P as Argon2Hasher
-    participant SE as sessions table
-    participant A as login_attempts table
 
     B->>H: POST /api/password/forgot with email
-    H->>S: request_password_reset(email)
     break the email is malformed
-        S-->>H: InvalidInput
         H-->>B: 400 email address is not valid
     end
-    S->>U: find_by_email
+    H-->>B: 202, before anything is looked up
+    H-)S: request_password_reset(email), in the background
     opt an active account has the address, and the email limit allows one
-        S->>L: issue a reset link (token hash, 1 h)
-        S->>M: send_link(email, ResetPassword, token)
+        S->>DB: queue_email
     end
-    H-->>B: 202, whatever happened
 
     Note over B: Later, the user opens the link to the /reset-password page
     B->>H: POST /api/password/reset with token and new_password
     H->>S: reset_password(token, new)
-    S->>L: find the link, without using it
-    S->>U: find_by_id, and compare the address
+    S->>DB: find_link_user, without using the link up
     break malformed, unknown, used, expired, or for another address
-        S-->>H: InvalidLink
         H-->>B: 400 Link is invalid or has expired
     end
     break the account is blocked
-        S-->>H: AccountBlocked
         H-->>B: 403
     end
     break the new password breaks a rule
-        S-->>H: InvalidInput
         H-->>B: 400, and the link still works
     end
     S->>P: hash(new)
-    S->>L: take the link
-    break a concurrent request took it first
-        S-->>H: InvalidLink
+    rect rgba(128, 128, 128, 0.15)
+        Note over S,DB: one transaction
+        S->>DB: lock the link's user, then look the link up again
+        S->>DB: set the hash, raise password_version, set email_verified_at
+        S->>DB: delete every session of the user
+        S->>DB: cancel their emails and delete all their links
+        S->>DB: delete the login's failed attempts
+    end
+    break a concurrent request used a link first
         H-->>B: 400
     end
-    S->>SE: delete every session of the user
-    S->>U: set_password_hash
-    S->>L: delete the user's other reset links
-    S->>U: set email_verified_at
-    S->>A: reset(the user's login)
     H-->>B: 204, no cookie
 ```
 
 - **No answer tells whether an account exists.** `forgot` answers 202 for a known address, an
-  unknown one, a blocked account, a user over the email limit, and when the email cannot be
-  queued. Only a malformed address is a 400. (Sign-up's 409 does reveal that an address is
-  taken; a reset adds nothing to that.)
+  unknown one, a blocked account and a user over the email limit. It answers before the address is
+  looked up, so the time shows nothing either. Only a malformed address is a 400. (Sign-up's 409
+  does reveal that an address is taken; a reset adds nothing to that.)
 - **The link is checked before the costly hash and used up only after it**, so a weak password
   or a busy hasher leaves the link working for another try, and a bad token costs no hash.
 - **A reset ends every session**, like a password change, and starts none: the user signs in with
-  the new password (OWASP Forgot Password Cheat Sheet). Sessions go first, so if a later step
-  fails, whoever knew the old password is out anyway.
+  the new password (OWASP Forgot Password Cheat Sheet). A sign-in with the old password that is
+  under way at that moment gets no session either (see [Sign-in](#sign-in)).
 - **A reset verifies the email**: the link reached the mailbox, which is all a verification link
   proves. It also clears the login's lockout, so the owner is not kept out by someone else's
   guesses.
+- **Nobody can keep the owner from a reset** by asking for resets of their account. The limit
+  counts the emails of the last hour, which is how long a link works, so whenever it refuses an
+  email, a link sent earlier still works.
 - **This is how an address taken by someone else is won back.** Sign-up does not verify the
   address, so anyone can register with another person's email. The owner of the mailbox can
   reset the password, which signs the impostor out, replaces their password and verifies the
   address for the owner.
-- A password change deletes the user's reset links, so an older link cannot undo it.
 
 ## Sending email
 
+A request only adds a row to `email_outbox`, in the same transaction as the change it belongs to
+(a transactional outbox). A background task of the server sends it.
+
 ```mermaid
-flowchart LR
-    S["AuthServiceImpl.send_link"] --> limit{"Per user and purpose:<br/>1 a minute, 5 a day?"}
-    limit -- over --> r429["TooManyAttempts<br/>(forgot: silent)"]
-    limit -- ok --> row["INSERT email_links row<br/>(token hash, address, expiry)"]
-    row --> compose["SmtpMailer: compose the email,<br/>a link to PUBLIC_URL with the token<br/>in the URL fragment"]
-    compose --> queue{"Queue of 100 full?"}
-    queue -- yes --> busy["MailError::Busy"]
-    queue -- no --> ok(["returns at once"])
-    queue -. "background task" .-> smtp["SMTP server<br/>(Mailpit in development)"]
-    smtp -. "failure: logged, not retried" .-> log["warning in the log"]
+sequenceDiagram
+    autonumber
+    participant T as Email task
+    participant S as AuthService
+    participant DB as PostgreSQL
+    participant M as SmtpMailer
+
+    loop every 2 s, and at once while there are emails
+        T->>S: deliver_next_email()
+        S->>S: make a new random token
+        rect rgba(128, 128, 128, 0.15)
+            Note over S,DB: claim_email, one transaction
+            S->>DB: take the next pending email that is due, FOR UPDATE SKIP LOCKED
+            S->>DB: count the attempt and schedule the next one
+            S->>DB: INSERT into email_links the token's SHA-256, the address and the expiry
+        end
+        S->>M: send_link(address, purpose, token), 20 s at most
+        alt accepted
+            S->>DB: status sent
+        else unreachable, no answer or "try later"
+            Note over S,DB: stays pending, the next attempt is scheduled already
+        else rejected for good, or the sixth attempt failed
+            S->>DB: status failed
+        end
+    end
 ```
 
-- The per-user limit (`EmailLinkPolicy::DEFAULT`) holds whatever addresses the requests come
-  from, so nobody can use the site to flood a mailbox. It is checked and the link inserted in one
-  transaction that locks the user's row, so parallel requests cannot pass it.
-- The request never waits for the mail server. A delivery that fails is logged with the purpose
-  and the error, never the token, and not retried: the user asks for another link. Emails still
-  in the queue are lost when the backend stops.
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending : requested
+    pending --> pending : attempt failed, next in 1, 2, 4, 8, 16 min
+    pending --> sent : the mail server took it
+    pending --> failed : rejected, or 6 attempts failed
+    pending --> cancelled : password changed or reset, email verified
+    sent --> [*] : purged after a day
+    failed --> [*] : purged after a day
+    cancelled --> [*] : purged after a day
+```
+
+- **Emails survive** an outage of the mail server of up to half an hour, and a restart of the
+  backend. If the backend stops between sending an email and recording it, the email goes out
+  twice; both links work.
+- **The queue holds no token.** The token is made when the email is sent and only its hash is
+  stored, so neither the queue nor a backup of it opens a link. A link's lifetime starts when it
+  is sent, not when it was requested.
+- **One bad email does not hold up the others**: a server that accepts the connection and says
+  nothing costs 20 s, and a rejected email is not tried again.
+- **Several instances** can run the task at once; each takes different emails.
+- **The limit per user** (`EmailLimits::DEFAULT`) holds whatever addresses the requests come from,
+  so nobody can use the site to flood a mailbox. It counts rows of the queue, which no user action
+  deletes. `failed` emails do not count, so a user can ask again at once.
 - The link's address comes from `PUBLIC_URL`, never from the request's `Host`, so a forged
   header cannot make the email point to another site. The token is after `#`, which browsers do
-  not send to servers, so it stays out of access logs and `Referer` headers.
+  not send to servers, so it stays out of access logs and `Referer` headers. It is never logged.
 
 ## Logout
 
@@ -440,7 +441,7 @@ sequenceDiagram
     autonumber
     actor B as Browser
     participant H as handler
-    participant S as AuthServiceImpl
+    participant S as AuthService
     participant SE as sessions table
 
     B->>H: POST /api/logout, cookie optional
@@ -516,7 +517,8 @@ stateDiagram-v2
 
 That allows about a hundred guesses a day per login. The lock is temporary, so an attacker can
 delay an account's owner but never shut them out for good; the per-IP limit slows that down too.
-A wrong current password on the password-change form counts the same way as a failed sign-in.
+A wrong current password on the password-change form counts the same way as a failed sign-in. A
+password reset by email ends the lock.
 
 ## Startup and background work
 
@@ -525,40 +527,38 @@ flowchart TD
     a([start]) --> b["Read settings from .env and the environment"]
     b --> c{"PASSWORD_PEPPER set and valid?<br/>PASSWORD_PEPPER_PREVIOUS valid if set?"}
     c -- no --> stop1(["exit with a message naming the variable"])
-    c -- yes --> d{"Session timeouts valid?<br/>MAIL_FROM, PUBLIC_URL, SMTP_URL valid?"}
+    c -- yes --> d{"Session timeouts valid?<br/>MAIL_FROM, PUBLIC_URL, SMTP_URL valid?<br/>FRONTEND_DIR empty or a built site?"}
     d -- no --> stop2([exit])
-    d -- yes --> m["Start the mail delivery task<br/>(warn if SMTP_URL has no TLS)"]
-    m --> e["Connect to PostgreSQL<br/>up to 10 tries, 2 s apart"]
+    d -- yes --> e["Connect to PostgreSQL<br/>up to 10 tries, 2 s apart"]
     e --> f["Run pending migrations"]
     f --> g["Build Argon2Hasher:<br/>one hashing slot per CPU,<br/>compute the dummy hash"]
-    g --> h["Start the purge task:<br/>now, then every 10 min"]
+    g --> h["Start the background tasks:<br/>email delivery every 2 s, purge every 10 min"]
     h --> i["Serve on port 3000"]
-    i --> j(["Ctrl+C or SIGTERM: stop accepting,<br/>finish requests in flight, exit"])
+    i --> j["Ctrl+C or SIGTERM: stop accepting,<br/>finish requests in flight"]
+    j --> k(["give background work 5 s, exit"])
 ```
 
 - Without a pepper the server refuses to start, on purpose: hashes made without it would stay
   weaker for good. The error names the variable, never its value.
-- The purge deletes sessions past either timeout, lockout rows with no attempt for a day, and
-  email links more than a day old (kept past their expiry because the daily email limit counts
-  them). A failed purge is logged and retried on the next tick.
+- The purge deletes sessions past either timeout, lockout rows with no attempt for a day, expired
+  links, and emails requested more than a day ago. A failed purge is logged and retried on the next
+  tick.
 
 ## When something fails
 
 | Failure | What the client gets | What it leaves behind |
 | --- | --- | --- |
-| PostgreSQL down, or no connection free within 5 s | 500 `Internal server error` | Nothing changes. Requests work again once the database is back, without a restart |
-| Every hashing slot busy for 5 s | 503 + `Retry-After: 5` | A sign-in attempt was already counted |
-| Request still running after 15 s | 503, empty body | The handler stops; a hash already started finishes and frees its slot |
+| PostgreSQL down, or no connection free within 5 s | 500 `Internal server error`; forgot password still 202 | Nothing changes. Requests work again once the database is back, without a restart |
+| Every hashing slot busy for 5 s | 503 + `Retry-After: 5` | Nothing. A sign-in attempt is not counted |
+| Request still running after 15 s | 503 `Request took too long` | The handler stops, and a transaction under way is rolled back. A hash already started finishes and frees its slot. A sign-in attempt stays counted |
 | OS random generator fails | 500 | No session is created |
 | Stored hash is not Argon2id, or names an unknown pepper | 500, logged | Nothing changes |
 | Rehash after a successful sign-in fails | Sign-in still succeeds; a warning is logged | The old hash stays and is replaced at a later sign-in |
 | Ending the previous session at sign-in fails | Sign-in still succeeds; a warning is logged | The old session lives until it expires |
 | Logout fails | 500, cookie not cleared | The session may still be live; the client can retry |
-| Password change fails after the sessions were deleted | 500 | Signed out everywhere; the old password still works |
-| Two password changes at once | One wins; the other gets 403 | One new password is stored; either browser may need to sign in again |
-| Mail server down or refusing | Nothing visible: sign-up gets 201, forgot gets 202, a new verification email 204 | The email is lost and a warning is logged; the user asks for another link once it works again |
-| Mail queue full (100 emails waiting) | Sign-up and forgot: nothing visible. A new verification email: 503 + `Retry-After: 5` | The email is not sent; the link row exists and counts toward the user's limit |
-| Reset fails after the link was used | 500 | The link is gone; if the sessions were deleted, the user is signed out and needs a new link |
+| Password change or reset fails at any step | 500 | Nothing changes: the old password, the sessions and the link stay as they were |
+| Two password changes at once | One wins; the other gets 403 | The first new password is stored, and only the browser that sent it stays signed in |
 | Two resets with the same link at once | One wins; the other gets 400 | One new password is stored |
-| Backend restart | Nothing visible | Sessions and lockouts survive (PostgreSQL); per-IP counters start from zero |
-| Several backend instances | Nothing visible | Sessions and lockouts are shared; each instance counts the per-IP limit on its own |
+| Mail server down, silent or refusing | Nothing visible | The email is tried again for half an hour, then given up; each failure is logged. A given-up email does not count toward the user's limit |
+| Backend restart | Nothing visible | Sessions, lockouts and queued emails survive (PostgreSQL); per-IP counters start from zero |
+| Several backend instances | Nothing visible | Sessions, lockouts and the email queue are shared; each instance counts the per-IP limit on its own |

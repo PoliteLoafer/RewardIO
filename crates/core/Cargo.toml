@@ -1,6 +1,6 @@
 [package]
 name = "rewardio-core"
-description = "RewardIO domain: entities, service and repository traits, business rules"
+description = "RewardIO domain: entities, rules, services and the traits they need from outside"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 async-trait.workspace = true
 base64ct = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
-serde = { workspace = true, features = ["derive"] }
+serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -20,6 +20,9 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# It depends on this crate in turn, which Cargo allows for dev-dependencies: the integration tests
+# use it, the library does not.
+rewardio-testing.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]

@@ -13,9 +13,9 @@ rewardio-core.workspace = true
 rewardio-infra.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["full"] }
-tower-http = { workspace = true, features = ["set-header", "timeout", "trace"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tower-http = { workspace = true, features = ["fs", "set-header", "trace"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tracing-appender.workspace = true
@@ -24,9 +24,10 @@ dotenvy.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 
 [dev-dependencies]
-rewardio-infra = { workspace = true, features = ["memory"] }
-async-trait.workspace = true
+rewardio-testing.workspace = true
+serde_json.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

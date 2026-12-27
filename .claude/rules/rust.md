@@ -34,9 +34,8 @@ looked up there. Clippy enforces the mechanical rules (for example `Debug` on pu
   `Result`. `expect` is only for invariants, and its message states the invariant, as in
   `expect("valid auth cookie header")` (M-PANIC-ON-BUG, M-PANIC-MESSAGE). A panic in a handler
   drops the request, and nothing may rely on catching it (M-PANIC-IS-STOP).
-- `core` and `infra` use `thiserror` enums (`RepositoryError`, `AuthError`, `InfraError`).
-  Extend them before adding an error type, and convert at the layer boundaries: sqlx or IO →
-  `InfraError` → `RepositoryError` → service error → HTTP status in the handler.
+- `core` uses `thiserror` enums (`StoreError`, `AuthError`). Extend them before adding an error
+  type, and convert at the layer boundaries: sqlx → `StoreError` → service error → `ApiError`.
 - `api` startup code returns `Box<dyn std::error::Error>`. Do not add a second application error
   type such as `anyhow` (M-APP-ERROR).
 
@@ -59,12 +58,15 @@ looked up there. Clippy enforces the mechanical rules (for example `Debug` on pu
 
 - Unit tests sit next to the code in `#[cfg(test)] mod tests`; integration tests live in
   `crates/<crate>/tests/`.
-- `core` services are tested against in-memory mocks of the repository traits, a fake hasher and
-  a `ManualClock` (`crates/core/tests/common/mod.rs`). HTTP behaviour is tested in
-  `crates/api/tests/` through `App::router_from_state` and `tower::ServiceExt::oneshot`, with the
-  in-memory repositories of `rewardio-infra` (feature `memory`).
-- The PostgreSQL repositories are tested in `crates/infra/tests/postgres_tests.rs` against a real
-  database when `REWARDIO_TEST_DATABASE_URL` is set (CI sets it); without it they are skipped.
+- `crates/testing` has the shared doubles: `MemoryAuthStore`, `FakeHasher`, `RecordingMailer`,
+  `ManualClock`. Add to them rather than writing another mock. `core` services are tested against
+  them in `crates/core/tests/`; HTTP behaviour in `crates/api/tests/` through `app::router` and
+  `tower::ServiceExt::oneshot`.
+- Storage is tested by the contract in `crates/testing/src/contract.rs`, on the in-memory store and,
+  in `crates/infra/tests/postgres_store.rs`, on PostgreSQL. A test that needs a server is
+  `#[ignore]`d with a reason, so that it is never mistaken for passed.
+- Tests do not wait for real time: they move the `ManualClock`, or pause tokio's clock
+  (`#[tokio::test(start_paused = true)]`).
 - Assert against known values (status codes, bodies, error variants), not against the code's
   own output (M-TAUTOLOGICAL-TESTS).
 - To test configuration, pass variables with `config::Environment::source`, as the `config.rs`

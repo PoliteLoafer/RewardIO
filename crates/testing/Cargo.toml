@@ -1,0 +1,18 @@
+[package]
+name = "rewardio-testing"
+description = "RewardIO test support: in-memory adapters and the contract tests of the storage traits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rewardio-core.workspace = true
+async-trait.workspace = true
+time = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

@@ -4,19 +4,14 @@ use async_trait::async_trait;
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use rewardio_core::{LinkPurpose, MailError, Mailer, SecretToken};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use rewardio_core::auth::{Email, LinkPurpose, MailError, Mailer, SecretToken};
 use std::fmt;
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 
-/// Emails waiting to go out. Past this, new ones are refused ([`MailError::Busy`]) rather than
-/// piling up in memory while the mail server is down.
-const QUEUE_CAPACITY: usize = 100;
-
-/// How long one delivery may take before it is given up.
-const SMTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one delivery may take in all before it is given up. It is shorter than the first
+/// retry of `DeliveryPolicy`, so an email is never sent twice at once.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where the emails go out through, who they are from, and where their links point.
 pub struct MailSettings {
@@ -42,27 +37,21 @@ impl fmt::Debug for MailSettings {
     }
 }
 
-/// Composes the emails and queues them for a background task that delivers them, so a request
-/// never waits for the mail server, and a failed delivery is only logged.
+/// Composes the emails and hands them to an SMTP server.
 pub struct SmtpMailer {
     from: Mailbox,
     public_url: String,
-    queue: mpsc::Sender<Outgoing>,
-}
-
-/// No `Debug`: the message holds the token.
-struct Outgoing {
-    purpose: LinkPurpose,
-    message: Message,
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    timeout: Duration,
 }
 
 impl SmtpMailer {
-    /// Checks the settings and starts the delivery task on the current tokio runtime.
+    /// Checks the settings. The server is contacted only when there is an email to send.
     ///
     /// # Errors
     ///
     /// Returns a message if the SMTP URL, the sender or the public URL is malformed.
-    pub fn start(settings: &MailSettings) -> Result<Self, String> {
+    pub fn new(settings: &MailSettings) -> Result<Self, String> {
         let from: Mailbox = settings
             .from
             .parse()
@@ -77,49 +66,43 @@ impl SmtpMailer {
         let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&settings.smtp_url)
             // The error describes what is wrong, never the URL itself.
             .map_err(|error| format!("SMTP_URL is not valid: {error}"))?
-            .timeout(Some(SMTP_TIMEOUT))
             // Introduces itself by the sender's domain; lettre would say "localhost", which some
             // mail servers refuse.
             .hello_name(ClientId::Domain(from.email.domain().to_string()))
             .build();
 
-        let (queue, mut outgoing) = mpsc::channel::<Outgoing>(QUEUE_CAPACITY);
-        tokio::spawn(async move {
-            while let Some(Outgoing { purpose, message }) = outgoing.recv().await {
-                if let Err(error) = transport.send(message).await {
-                    tracing::warn!(?purpose, error = %error, "email not delivered");
-                }
-            }
-        });
-
         Ok(Self {
             from,
             public_url,
-            queue,
+            transport,
+            timeout: DELIVERY_TIMEOUT,
         })
     }
 
     fn compose(
         &self,
-        to: &str,
+        to: &Email,
         purpose: LinkPurpose,
         token: &SecretToken,
     ) -> Result<Message, MailError> {
-        let to: Mailbox = to.parse().map_err(|error| {
-            MailError::Failed(format!("recipient is not a valid address: {error}"))
-        })?;
+        // An `Address`, not a `Mailbox`: the whole text is the address, never a display name with
+        // another address behind it.
+        let to: Address = to
+            .as_str()
+            .parse()
+            .map_err(|error| MailError::Rejected(format!("recipient is not valid: {error}")))?;
         let (subject, body) = render(&self.public_url, purpose, token);
         Message::builder()
             .from(self.from.clone())
-            .to(to)
+            .to(Mailbox::new(None, to))
             .subject(subject)
             .header(ContentType::TEXT_PLAIN)
             .body(body)
-            .map_err(|error| MailError::Failed(format!("email could not be built: {error}")))
+            .map_err(|error| MailError::Rejected(format!("email could not be built: {error}")))
     }
 }
 
-// Written by hand: the queued messages hold tokens.
+// Written by hand: the transport holds the SMTP password.
 impl fmt::Debug for SmtpMailer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmtpMailer")
@@ -133,19 +116,22 @@ impl fmt::Debug for SmtpMailer {
 impl Mailer for SmtpMailer {
     async fn send_link(
         &self,
-        to: &str,
+        to: &Email,
         purpose: LinkPurpose,
         token: &SecretToken,
     ) -> Result<(), MailError> {
         let message = self.compose(to, purpose, token)?;
-        self.queue
-            .try_send(Outgoing { purpose, message })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => MailError::Busy,
-                TrySendError::Closed(_) => {
-                    MailError::Failed("the mail delivery task has stopped".to_string())
-                }
-            })
+        // The timeout is around the whole exchange: lettre's own covers only the connection, so a
+        // server that accepts it and then says nothing would hold the caller forever.
+        match tokio::time::timeout(self.timeout, self.transport.send(message)).await {
+            Ok(Ok(_accepted)) => Ok(()),
+            Ok(Err(error)) if error.is_permanent() => Err(MailError::Rejected(error.to_string())),
+            Ok(Err(error)) => Err(MailError::Unavailable(error.to_string())),
+            Err(_elapsed) => Err(MailError::Unavailable(format!(
+                "no answer within {} s",
+                self.timeout.as_secs()
+            ))),
+        }
     }
 }
 
@@ -220,8 +206,22 @@ fn is_encrypted(smtp_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     const SITE: &str = "https://rewardio.example";
+
+    fn email(address: &str) -> Email {
+        Email::parse(address).unwrap()
+    }
+
+    fn mailer(smtp_url: &str) -> SmtpMailer {
+        SmtpMailer::new(&settings(
+            smtp_url,
+            "RewardIO <no-reply@rewardio.example>",
+            SITE,
+        ))
+        .unwrap()
+    }
 
     fn settings(smtp_url: &str, from: &str, public_url: &str) -> MailSettings {
         MailSettings {
@@ -299,31 +299,29 @@ mod tests {
         assert!(!is_encrypted("smtp://mail.example:587?tls=opportunistic"));
     }
 
-    #[tokio::test]
-    async fn malformed_settings_are_refused() {
+    #[test]
+    fn malformed_settings_are_refused() {
         let from = "RewardIO <no-reply@rewardio.example>";
 
-        let bad_from = SmtpMailer::start(&settings("smtp://localhost:1025", "nobody", SITE));
-        let bad_site = SmtpMailer::start(&settings("smtp://localhost:1025", from, "rewardio"));
-        let bad_smtp = SmtpMailer::start(&settings("ftp://localhost", from, SITE));
+        let bad_from = SmtpMailer::new(&settings("smtp://localhost:1025", "nobody", SITE));
+        let bad_site = SmtpMailer::new(&settings("smtp://localhost:1025", from, "rewardio"));
+        let bad_smtp = SmtpMailer::new(&settings("ftp://localhost", from, SITE));
 
         assert!(bad_from.unwrap_err().starts_with("MAIL_FROM"));
         assert!(bad_site.unwrap_err().starts_with("PUBLIC_URL"));
         assert!(bad_smtp.unwrap_err().starts_with("SMTP_URL"));
     }
 
-    #[tokio::test]
-    async fn composed_email_has_the_addresses_and_subject() {
-        let mailer = SmtpMailer::start(&settings(
-            "smtp://localhost:1025",
-            "RewardIO <no-reply@rewardio.example>",
-            SITE,
-        ))
-        .unwrap();
+    #[test]
+    fn composed_email_has_the_addresses_and_subject() {
         let token = SecretToken::generate().unwrap();
 
-        let message = mailer
-            .compose("alice@example.com", LinkPurpose::VerifyEmail, &token)
+        let message = mailer("smtp://localhost:1025")
+            .compose(
+                &email("alice@example.com"),
+                LinkPurpose::VerifyEmail,
+                &token,
+            )
             .unwrap();
         let text = String::from_utf8(message.formatted()).unwrap();
 
@@ -342,9 +340,92 @@ mod tests {
             text.contains("Content-Transfer-Encoding: quoted-printable\r\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_recipient_is_exactly_the_address_of_the_account() {
+        let mailer = mailer("smtp://localhost:1025");
+        let token = SecretToken::generate().unwrap();
+
+        // Every address the domain accepts, the mail library accepts too, and reads the same way.
+        for address in [
+            "alice@example.com",
+            "first.last+tag@mail.example.co.uk",
+            "o'brien@example.com",
+            "!#$%&'*+-/=?^_`{|}~@example.com",
+            "a@xn--e1afmkfd.example",
+        ] {
+            let message = mailer
+                .compose(&email(address), LinkPurpose::VerifyEmail, &token)
+                .unwrap();
+
+            let recipients: Vec<String> = message
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(recipients, [address]);
+        }
+    }
+
+    /// Runs a mail server that greets each connection with `greeting`, if any, and then says
+    /// nothing. Returns its URL.
+    async fn silent_server(greeting: Option<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if let Some(greeting) = greeting {
+                    stream.write_all(greeting.as_bytes()).await.unwrap();
+                }
+                open.push(stream);
+            }
+        });
+        format!("smtp://{address}")
+    }
+
+    async fn send(mailer: &SmtpMailer) -> Result<(), MailError> {
+        let token = SecretToken::generate().unwrap();
         mailer
-            .compose("not an address", LinkPurpose::VerifyEmail, &token)
-            .unwrap_err();
+            .send_link(
+                &email("alice@example.com"),
+                LinkPurpose::VerifyEmail,
+                &token,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_does_not_hold_the_sender() {
+        let mut mailer = mailer(&silent_server(None).await);
+        mailer.timeout = Duration::from_millis(50);
+
+        let result = send(&mailer).await;
+
+        assert!(
+            matches!(result, Err(MailError::Unavailable(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_final_and_a_temporary_failure_is_not() {
+        let refusing = mailer(&silent_server(Some("554 No service here\r\n")).await);
+        let busy = mailer(&silent_server(Some("421 Try again later\r\n")).await);
+
+        let refused = send(&refusing).await;
+        let postponed = send(&busy).await;
+
+        assert!(
+            matches!(refused, Err(MailError::Rejected(_))),
+            "{refused:?}"
+        );
+        assert!(
+            matches!(postponed, Err(MailError::Unavailable(_))),
+            "{postponed:?}"
+        );
     }
 
     #[test]

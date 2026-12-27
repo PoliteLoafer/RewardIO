@@ -1,9 +1,13 @@
-use crate::domain::token::TokenHash;
-use crate::domain::user::UserId;
+use super::account::UserId;
+use super::token::TokenHash;
 use time::{Duration, OffsetDateTime};
 
 /// `last_seen_at` is written at most once per interval, so most requests only read the session.
 const TOUCH_INTERVAL: Duration = Duration::minutes(1);
+
+/// The longest timeout accepted. Past it a session is as good as endless, and a much larger value
+/// would overflow the date of its end.
+const MAX_TIMEOUT: Duration = Duration::days(365);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -39,10 +43,13 @@ impl SessionPolicy {
         let to_duration = |secs: u64| {
             i64::try_from(secs)
                 .ok()
-                .filter(|secs| *secs > 0)
                 .map(Duration::seconds)
+                .filter(|timeout| (Duration::seconds(1)..=MAX_TIMEOUT).contains(timeout))
                 .ok_or_else(|| {
-                    format!("session timeout must be between 1 and {} seconds", i64::MAX)
+                    format!(
+                        "a session timeout must be between 1 and {} seconds",
+                        MAX_TIMEOUT.whole_seconds()
+                    )
                 })
         };
         let idle_timeout = to_duration(idle_secs)?;
@@ -95,6 +102,9 @@ mod tests {
         SessionPolicy::from_secs(0, 60).unwrap_err();
         SessionPolicy::from_secs(120, 60).unwrap_err();
         SessionPolicy::from_secs(u64::MAX, u64::MAX).unwrap_err();
+        // Fits an `i64`, but the end of such a session would be past the year 9999.
+        SessionPolicy::from_secs(1800, 999_999_999_999).unwrap_err();
+        SessionPolicy::from_secs(1800, 365 * 24 * 60 * 60).unwrap();
         SessionPolicy::from_secs(60, 60).unwrap();
     }
 

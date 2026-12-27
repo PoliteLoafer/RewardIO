@@ -1,45 +1,56 @@
-use rewardio_core::{Password, SignUp};
-use serde::Deserialize;
+//! The JSON bodies of the auth endpoints.
+
+use rewardio_core::InvalidInput;
+use rewardio_core::auth::{
+    DisplayName, Email, Login, NewPassword, Password, SignUp, User, UserRole,
+};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 // `Password` hides itself in `Debug`, so the DTOs with only passwords can derive it. Those with a
 // link token write `Debug` by hand: the token is a bearer secret.
 
 #[derive(Deserialize, Debug)]
-pub struct SignupRequest {
-    pub login: String,
-    pub password: Password,
-    pub name: String,
-    pub email: String,
+pub(super) struct SignupRequest {
+    pub(super) login: String,
+    pub(super) password: Password,
+    pub(super) name: String,
+    pub(super) email: String,
 }
 
-impl From<SignupRequest> for SignUp {
-    fn from(request: SignupRequest) -> Self {
-        Self {
-            login: request.login,
-            password: request.password,
-            name: request.name,
-            email: request.email,
-        }
+impl TryFrom<SignupRequest> for SignUp {
+    type Error = InvalidInput;
+
+    fn try_from(request: SignupRequest) -> Result<Self, InvalidInput> {
+        let login = Login::parse(&request.login)?;
+        let email = Email::parse(&request.email)?;
+        let name = DisplayName::parse(&request.name)?;
+        let password = NewPassword::check(request.password, &login, &email)?;
+        Ok(Self {
+            login,
+            email,
+            name,
+            password,
+        })
     }
 }
 
 #[derive(Deserialize, Debug)]
-pub struct SigninRequest {
-    pub login: String,
-    pub password: Password,
+pub(super) struct SigninRequest {
+    pub(super) login: String,
+    pub(super) password: Password,
 }
 
 #[derive(Deserialize, Debug)]
-pub struct ChangePasswordRequest {
-    pub current_password: Password,
-    pub new_password: Password,
+pub(super) struct ChangePasswordRequest {
+    pub(super) current_password: Password,
+    pub(super) new_password: Password,
 }
 
 /// The token from a verification link.
 #[derive(Deserialize)]
-pub struct VerifyEmailRequest {
-    pub token: String,
+pub(super) struct VerifyEmailRequest {
+    pub(super) token: String,
 }
 
 impl fmt::Debug for VerifyEmailRequest {
@@ -51,15 +62,15 @@ impl fmt::Debug for VerifyEmailRequest {
 }
 
 #[derive(Deserialize, Debug)]
-pub struct ForgotPasswordRequest {
-    pub email: String,
+pub(super) struct ForgotPasswordRequest {
+    pub(super) email: String,
 }
 
 /// The token from a reset link, and the new password.
 #[derive(Deserialize)]
-pub struct ResetPasswordRequest {
-    pub token: String,
-    pub new_password: Password,
+pub(super) struct ResetPasswordRequest {
+    pub(super) token: String,
+    pub(super) new_password: Password,
 }
 
 impl fmt::Debug for ResetPasswordRequest {
@@ -68,6 +79,31 @@ impl fmt::Debug for ResetPasswordRequest {
             .field("token", &"<redacted>")
             .field("new_password", &self.new_password)
             .finish()
+    }
+}
+
+/// What the API shows of a user: never the id, the status or anything about the password.
+#[derive(Serialize, Debug)]
+pub(super) struct UserResponse {
+    pub(super) login: String,
+    pub(super) name: String,
+    pub(super) email: String,
+    pub(super) email_verified: bool,
+    pub(super) role: &'static str,
+}
+
+impl From<User> for UserResponse {
+    fn from(user: User) -> Self {
+        Self {
+            login: user.login.as_str().to_string(),
+            name: user.name.as_str().to_string(),
+            email: user.email.as_str().to_string(),
+            email_verified: user.email_verified,
+            role: match user.role {
+                UserRole::Admin => "Admin",
+                UserRole::User => "User",
+            },
+        }
     }
 }
 

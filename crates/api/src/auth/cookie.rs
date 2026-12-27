@@ -1,5 +1,5 @@
 use axum::http::{HeaderMap, HeaderValue, header};
-use rewardio_core::SecretToken;
+use rewardio_core::auth::SecretToken;
 
 /// The cookie name over HTTPS. With the `__Host-` prefix, browsers accept the cookie only if it is
 /// `Secure`, has `Path=/` and no `Domain`, so another subdomain cannot set or replace it

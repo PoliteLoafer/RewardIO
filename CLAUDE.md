@@ -1,16 +1,17 @@
 # RewardIO
 
 Rust backend (Axum, PostgreSQL through SQLx) and a React + TypeScript (Vite) frontend, run
-together with Docker Compose. The backend is a workspace of three crates: `core` (domain),
-`infra` (adapters) and `api` (HTTP and startup).
+together with Docker Compose. The backend is a workspace of four crates: `core` (domain),
+`infra` (adapters), `api` (HTTP and startup) and `testing` (test support, never shipped).
 
 ## Commands
 
 - Build: `cargo build --workspace`
 - Test: `cargo test --workspace` (one crate: `cargo test -p rewardio-api`). The tests need no
-  database, and the whole workspace runs in seconds. The PostgreSQL repository tests
-  (`crates/infra/tests/postgres_tests.rs`) run only when `REWARDIO_TEST_DATABASE_URL` points to a
-  database (CI sets it) and pass without checking anything otherwise.
+  database, and the whole workspace runs in seconds. The PostgreSQL storage tests
+  (`crates/infra/tests/postgres_store.rs`) are `ignored` without a server; run them with
+  `DATABASE_URL` set and `-- --include-ignored`, as CI does (the command is in `README.md`).
+- Frontend: `npm test` and `npm run build` in `frontend/`.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all`
 - Dependency audit: `cargo audit` (install once with `cargo install cargo-audit --locked`)
@@ -22,13 +23,14 @@ together with Docker Compose. The backend is a workspace of three crates: `core`
 ## Before a change is done
 
 - Run fmt, clippy and the workspace tests. CI (`.github/workflows/ci.yml`) fails on any of
-  them, and also checks the MSRV and the frontend build.
+  them, and also checks the MSRV and the frontend's tests and build.
 - After changing a `Cargo.toml` or `Cargo.lock`, also run `cargo audit`
   (`.github/workflows/audit.yml` runs it on every pull request and daily).
 - The CI job names are required status checks on `master`. Renaming a job blocks every pull
   request until the branch protection lists the new name, so leave them as they are.
 - A change to authentication (an endpoint, a status, a rule, a table) updates `docs/back/auth/`
-  in the same change; `api.md` there is the contract the frontend is built against.
+  in the same change; `api.md` there is the contract the frontend is built against
+  (`frontend/src/features/auth/api.ts`).
 - `README.md` stays short: setup, commands and links. How a feature works goes in `docs/`
   (auth in `docs/back/auth/`), not in the README.
 - A new feature comes with tests that check observable behaviour (status, body, stored state,
@@ -56,3 +58,4 @@ when a matching file is opened:
 - `api.md`: Axum handlers, DTOs, status codes and route tests in `crates/api`
 - `database.md`: SQLx queries, repositories and migrations
 - `security.md`: passwords, sessions, secrets, sensitive data and the dependency audit
+- `frontend.md`: structure, API calls and tests of the React app

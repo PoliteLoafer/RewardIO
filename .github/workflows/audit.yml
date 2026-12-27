@@ -1,5 +1,6 @@
-# cargo-audit against the RustSec advisory database (config: .cargo/audit.toml). It also runs
-# daily, because new advisories are published for dependencies that have not changed here.
+# cargo-audit against the RustSec advisory database (config: .cargo/audit.toml), and npm audit for
+# the frontend. They also run daily, because new advisories are published for dependencies that
+# have not changed here.
 name: Security audit
 
 on:
@@ -14,7 +15,7 @@ on:
 permissions:
   contents: read
 
-# The job name is a required status check on `master`; keep it stable.
+# The name `cargo audit` is a required status check on `master`; keep it stable.
 jobs:
   audit:
     name: cargo audit
@@ -25,3 +26,15 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  npm-audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      # Reads package-lock.json only, so nothing needs to be installed.
+      - run: npm audit --package-lock-only
+        working-directory: ./frontend

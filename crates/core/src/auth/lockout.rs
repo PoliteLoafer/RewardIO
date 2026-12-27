@@ -10,7 +10,22 @@ pub struct LoginAttempts {
     pub locked_until: Option<OffsetDateTime>,
 }
 
-/// Whether a sign-in attempt may check the password.
+impl LoginAttempts {
+    /// The attempts as if the last one had not been made, for one that ended before the password
+    /// was checked (the server was busy).
+    ///
+    /// The lock goes too. Once a login has been locked, attempts are let in one at a time, so the
+    /// lock is the withdrawn attempt's own; before that, fewer attempts are left than a lock needs.
+    #[must_use]
+    pub fn withdraw_one(self) -> Self {
+        Self {
+            failures: self.failures.saturating_sub(1),
+            locked_until: None,
+        }
+    }
+}
+
+/// Whether something that is limited may happen now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
     Allowed,
@@ -118,6 +133,17 @@ mod tests {
             }
         );
         assert_eq!(stored, locked);
+    }
+
+    #[test]
+    fn a_withdrawn_attempt_leaves_no_trace() {
+        let policy = LockoutPolicy::DEFAULT;
+
+        let (_, locked) = policy.admit(attempts(4), NOW);
+
+        assert!(locked.locked_until.is_some());
+        assert_eq!(locked.withdraw_one(), attempts(4));
+        assert_eq!(attempts(0).withdraw_one(), attempts(0));
     }
 
     #[test]

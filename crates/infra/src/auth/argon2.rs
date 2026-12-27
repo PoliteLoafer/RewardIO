@@ -5,7 +5,7 @@ use argon2::password_hash::{Error as PhcError, PasswordHasher as _, PasswordVeri
 use argon2::{Algorithm, Argon2, KeyId, Params, ParamsBuilder, Version};
 use async_trait::async_trait;
 use base64ct::{Base64, Encoding};
-use rewardio_core::{HashError, Password, PasswordHash, PasswordHasher, Verification};
+use rewardio_core::auth::{HashError, Password, PasswordHash, PasswordHasher, Verification};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,7 +1,8 @@
-use rewardio_core::SessionPolicy;
-use rewardio_infra::{MailSettings, Pepper};
+use rewardio_core::auth::SessionPolicy;
+use rewardio_infra::auth::{MailSettings, Pepper};
 use serde::Deserialize;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Runtime settings, read from defaults, `.env` and the environment.
 #[derive(Deserialize, Clone)]
@@ -31,6 +32,9 @@ pub struct Config {
     pub mail_from: String,
     /// The address of the site that emailed links open.
     pub public_url: String,
+    /// The directory of the built frontend (`npm run build`) to serve next to the API, or empty to
+    /// serve only the API; see [`Config::frontend`].
+    pub frontend_dir: String,
 }
 
 // Written by hand so the peppers and the database and SMTP passwords never reach logs
@@ -62,6 +66,7 @@ impl fmt::Debug for Config {
             .field("smtp_url", &"<redacted>")
             .field("mail_from", &self.mail_from)
             .field("public_url", &self.public_url)
+            .field("frontend_dir", &self.frontend_dir)
             .finish()
     }
 }
@@ -110,6 +115,8 @@ impl Config {
             .set_default("smtp_url", "smtp://localhost:1025")?
             .set_default("mail_from", "RewardIO <no-reply@rewardio.localhost>")?
             .set_default("public_url", "http://localhost:5173")?
+            // In development the Vite dev server serves the frontend.
+            .set_default("frontend_dir", "")?
             .add_source(config::Environment::default().source(vars.clone()))
             .add_source(
                 config::Environment::with_prefix("REWARDIO")
@@ -155,9 +162,30 @@ impl Config {
         }
     }
 
+    /// Where the built frontend is, if this server is to serve it.
+    ///
     /// # Errors
     ///
-    /// Returns a message if the session timeouts are zero or contradict each other.
+    /// Returns a message if the directory has no `index.html`: the site would answer every page
+    /// with 404.
+    pub fn frontend(&self) -> Result<Option<PathBuf>, String> {
+        if self.frontend_dir.trim().is_empty() {
+            return Ok(None);
+        }
+        let dir = PathBuf::from(&self.frontend_dir);
+        if dir.join("index.html").is_file() {
+            Ok(Some(dir))
+        } else {
+            Err(format!(
+                "FRONTEND_DIR has no index.html: {}",
+                self.frontend_dir
+            ))
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Returns a message if the session timeouts are out of range or contradict each other.
     pub fn session_policy(&self) -> Result<SessionPolicy, String> {
         SessionPolicy::from_secs(
             self.session_idle_timeout_secs,
@@ -244,6 +272,17 @@ mod tests {
         ]);
 
         config.session_policy().unwrap_err();
+    }
+
+    #[test]
+    fn the_frontend_is_served_only_from_a_built_directory() {
+        assert_eq!(load(&[]).frontend(), Ok(None));
+
+        let missing = load(&[("FRONTEND_DIR", "no/such/directory")]);
+        assert_eq!(
+            missing.frontend().unwrap_err(),
+            "FRONTEND_DIR has no index.html: no/such/directory"
+        );
     }
 
     #[test]

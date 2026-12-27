@@ -9,6 +9,7 @@ This project consists of a Rust backend (Axum) and a React TypeScript frontend (
 - `/crates/core`: Pure business logic, models, and traits (domain).
 - `/crates/infra`: Infrastructure implementations (database, external services).
 - `/crates/api`: Axum web server (entry point).
+- `/crates/testing`: Test support: in-memory implementations and the contract tests for storage.
 - `/frontend`: React + TypeScript + Vite app.
 - `docker-compose.yml`: Orchestration for both services.
 
@@ -36,13 +37,16 @@ Ensure you have Docker and Docker Compose installed.
     If you need to rebuild images (for example, after Dockerfile/dependency changes):
 
     ```bash
-    docker compose up --build
+    docker compose up --build --renew-anon-volumes
     ```
+
+    (`--renew-anon-volumes` makes the frontend container pick up new npm packages.)
 
 3.  **Access the applications:**
 
     - **Frontend:** [http://localhost:5173](http://localhost:5173)
-    - **Backend API:** [http://localhost:3000/api/hello](http://localhost:3000/api/hello)
+    - **Backend:** [http://localhost:3000](http://localhost:3000), the API under `/api` and the
+      site as built into the image (the emails link to the one on port 5173)
     - **Mailpit** (catches every email the backend sends): [http://localhost:8025](http://localhost:8025)
 
 ## Running Tests
@@ -59,34 +63,21 @@ Or using the provided script:
 ./scripts/test.sh
 ```
 
-The PostgreSQL repository tests (`crates/infra/tests/postgres_tests.rs`) need a database and
-pass without checking anything when `REWARDIO_TEST_DATABASE_URL` is not set. CI sets it. To run
-them locally against a scratch database in the Compose PostgreSQL:
+The tests of the PostgreSQL storage (`crates/infra/tests/postgres_store.rs`) need a server and are
+reported as `ignored` without one. CI runs them. To run them locally on the Compose PostgreSQL
+(each test creates a database of its own and drops it):
 
 ```bash
 docker compose up -d postgres
-docker compose exec postgres psql -U rewardio -c "CREATE DATABASE rewardio_test"
-REWARDIO_TEST_DATABASE_URL=postgres://rewardio:rewardio@localhost:5432/rewardio_test \
-  cargo test -p rewardio-infra --test postgres_tests
+DATABASE_URL=postgres://rewardio:rewardio@localhost:5432/postgres \
+  cargo test -p rewardio-infra --test postgres_store -- --include-ignored
 ```
 
-To run tests for a specific crate:
+The frontend tests need no backend:
 
 ```bash
-cargo test -p rewardio-core
-cargo test -p rewardio-infra
-cargo test -p rewardio-api
+cd frontend && npm ci && npm test
 ```
-
-### Running Tests in Docker
-
-If you want to run tests within the Docker environment (to ensure consistency with production), you can use the following command:
-
-```bash
-docker compose run --rm backend cargo test
-```
-
-The frontend is configured to proxy `/api` requests to the backend service.
 
 ## Code Quality
 
@@ -133,6 +124,8 @@ Current migrations:
 - `20260515141300_create_hello_messages`
 - `20261219074516_auth_sessions_and_lockout`
 - `20261222201037_email_verification_and_password_reset`
+- `20261222204903_drop_hello_messages`
+- `20261222205210_email_outbox_and_password_version`
 
 What a migration changes, and what its down file loses, is in the migration files and in the
 docs of the feature (for auth, [`docs/back/auth/data.md`](docs/back/auth/data.md)).

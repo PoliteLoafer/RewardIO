@@ -1,3 +1,11 @@
+/* Poppins comes with the site: the pages may not load anything from another origin. It has no
+   Cyrillic letters, so those are shown in the next font of --font-sans. */
+@import '@fontsource/poppins/latin-400.css';
+@import '@fontsource/poppins/latin-600.css';
+@import '@fontsource/poppins/latin-700.css';
+@import '@fontsource/poppins/latin-ext-400.css';
+@import '@fontsource/poppins/latin-ext-600.css';
+@import '@fontsource/poppins/latin-ext-700.css';
 @import 'tailwindcss';
 
 /*
@@ -5,6 +13,8 @@
  * class: --color-brand gives bg-brand, text-brand and border-brand. The design has no dark version.
  */
 @theme {
+  --font-sans: Poppins, system-ui, sans-serif;
+
   --color-ink: #1c1c28;
   --color-muted: #5b5b6e;
   --color-page: #f5f5fa;
@@ -25,7 +35,6 @@
 
 :root {
   color-scheme: light;
-  font-family: system-ui, sans-serif;
   line-height: 1.5;
 }
 

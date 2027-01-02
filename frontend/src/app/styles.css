@@ -1,17 +1,30 @@
 @import 'tailwindcss';
 
-:root {
-  color-scheme: light dark;
-  --text: light-dark(#1c1c28, #ececf4);
-  --muted: light-dark(#5b5b6e, #a5a5b8);
-  --page: light-dark(#f5f5fa, #14141c);
-  --surface: light-dark(#ffffff, #1e1e2a);
-  --border: light-dark(#8a8a9c, #6b6b80);
-  --accent: light-dark(#4b3fc4, #a9a1ff);
-  --on-accent: light-dark(#ffffff, #14141c);
-  --error: light-dark(#a8182c, #ff9aa7);
-  --success: light-dark(#14663a, #7fd8a4);
+/*
+ * The colours of the design (Figma, "Home page"), read off the picture. Each one is also a utility
+ * class: --color-brand gives bg-brand, text-brand and border-brand. The design has no dark version.
+ */
+@theme {
+  --color-ink: #1c1c28;
+  --color-muted: #5b5b6e;
+  --color-page: #f5f5fa;
+  --color-surface: #ffffff;
+  --color-line: #8a8a9c;
+  --color-brand: #7612e0;
+  --color-brand-strong: #5c0cb3;
+  --color-brand-tint: #f3eafd;
+  --color-on-brand: #ffffff;
+  --color-error: #a8182c;
+  --color-success: #14663a;
 
+  /* The background of the sign-in pages, from left to right. */
+  --color-dusk: #7872e0;
+  --color-haze: #c4c5f3;
+  --color-sky: #b7efff;
+}
+
+:root {
+  color-scheme: light;
   font-family: system-ui, sans-serif;
   line-height: 1.5;
 }
@@ -20,8 +33,8 @@
 @layer base {
   body {
     margin: 0;
-    color: var(--text);
-    background: var(--page);
+    color: var(--color-ink);
+    background: var(--color-page);
   }
 
   h1 {
@@ -34,12 +47,12 @@
   }
 
   a {
-    color: var(--accent);
+    color: var(--color-brand);
     text-decoration: underline;
   }
 
   :focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--color-brand);
     outline-offset: 2px;
   }
 
@@ -58,12 +71,12 @@
     width: 100%;
     color: inherit;
     background: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--color-line);
   }
 
   button {
-    color: var(--on-accent);
-    background: var(--accent);
+    color: var(--color-on-brand);
+    background: var(--color-brand);
     border: 1px solid transparent;
     cursor: pointer;
   }
@@ -87,7 +100,7 @@
     justify-content: space-between;
     gap: 0.5rem 1rem;
     padding: 0.75rem 1.5rem;
-    background: var(--surface);
+    background: var(--color-surface);
   }
 
   .site-header nav {
@@ -111,7 +124,7 @@
 
   .card {
     padding: 1.5rem;
-    background: var(--surface);
+    background: var(--color-surface);
     border-radius: 0.75rem;
     overflow-wrap: anywhere;
   }
@@ -132,7 +145,7 @@
   }
 
   button.quiet {
-    color: var(--accent);
+    color: var(--color-brand);
     background: transparent;
     border-color: currentcolor;
   }
@@ -145,7 +158,7 @@
   .hint,
   .loading,
   dt {
-    color: var(--muted);
+    color: var(--color-muted);
   }
 
   .notice {
@@ -154,10 +167,10 @@
   }
 
   .notice.error {
-    color: var(--error);
+    color: var(--color-error);
   }
 
   .notice.success {
-    color: var(--success);
+    color: var(--color-success);
   }
 }

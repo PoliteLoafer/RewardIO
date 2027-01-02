@@ -15,26 +15,26 @@
 
 /*
  * The colours of the design (Figma, "Home page"), read off the picture. The design has no
- * dark version.
+ * dark version yet, so the dark colours (the second ones) are our own.
  */
 @theme {
   --font-sans: Poppins, Montserrat, system-ui, sans-serif;
 
-  --color-ink: #1c1c28;
-  --color-muted: #5b5b6e;
-  --color-page: #f5f5fa;
-  --color-surface: #ffffff;
-  --color-line: #8a8a9c;
-  --color-brand: #7612e0;
-  --color-brand-strong: #5c0cb3;
-  --color-brand-tint: #f3eafd;
-  --color-on-brand: #ffffff;
-  --color-error: #a8182c;
-  --color-success: #14663a;
+  --color-ink: light-dark(#1c1c28, #ececf4);
+  --color-muted: light-dark(#5b5b6e, #a5a5b8);
+  --color-page: light-dark(#f5f5fa, #14141c);
+  --color-surface: light-dark(#ffffff, #1e1e2a);
+  --color-line: light-dark(#8a8a9c, #6b6b80);
+  --color-brand: light-dark(#7612e0, #b794ff);
+  --color-brand-strong: light-dark(#5c0cb3, #cdb5ff);
+  --color-brand-tint: light-dark(#f3eafd, #2f2545);
+  --color-on-brand: light-dark(#ffffff, #14141c);
+  --color-error: light-dark(#a8182c, #ff9aa7);
+  --color-success: light-dark(#14663a, #7fd8a4);
 }
 
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
 }
 
 /* Elements. In layers, so that Tailwind's utility classes win over these rules. */

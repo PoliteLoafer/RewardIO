@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Button } from '../../../shared/Button.tsx'
 import { Card, Field, Form, Notice } from '../../../shared/ui.tsx'
 import { useSubmit } from '../../../shared/useSubmit.ts'
 import { ApiError } from '../../../shared/api.ts'
@@ -49,9 +50,9 @@ function EmailReminder() {
       <p>We have sent you a link to confirm your email. Check your inbox, and the spam folder.</p>
       {sent && <Notice kind="success">A new link is on its way.</Notice>}
       {state.error !== undefined && <Notice kind="error">{state.error}</Notice>}
-      <button type="button" onClick={state.submit} disabled={state.disabled}>
+      <Button onClick={state.submit} disabled={state.disabled}>
         Send the link again
-      </button>
+      </Button>
     </>
   )
 }
@@ -97,9 +98,9 @@ function SignOutEverywhere() {
     <Card title="Devices">
       <p>Lost a device, or signed in on someone else's? This signs you out on all of them.</p>
       {state.error !== undefined && <Notice kind="error">{state.error}</Notice>}
-      <button type="button" onClick={state.submit} disabled={state.disabled}>
+      <Button onClick={state.submit} disabled={state.disabled}>
         Sign out everywhere
-      </button>
+      </Button>
     </Card>
   )
 }

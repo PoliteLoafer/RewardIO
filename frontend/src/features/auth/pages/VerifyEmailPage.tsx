@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { ApiError } from '../../../shared/api.ts'
+import { Button } from '../../../shared/Button.tsx'
 import { Card, Notice } from '../../../shared/ui.tsx'
 import { useSubmit } from '../../../shared/useSubmit.ts'
 import { authApi } from '../api.ts'
@@ -64,9 +65,9 @@ function Verification({ token }: { token: string }) {
   return (
     <>
       <Notice kind="error">{state.error}</Notice>
-      <button type="button" onClick={state.submit} disabled={state.disabled}>
+      <Button onClick={state.submit} disabled={state.disabled}>
         Try again
-      </button>
+      </Button>
     </>
   )
 }

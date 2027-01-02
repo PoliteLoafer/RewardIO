@@ -1,4 +1,5 @@
 import { type InputHTMLAttributes, type ReactNode, useId } from 'react'
+import { Button } from './Button.tsx'
 import type { Submit } from './useSubmit.ts'
 
 export function Card({ title, children }: { title: string; children: ReactNode }) {
@@ -63,9 +64,9 @@ export function Form({
     <form onSubmit={state.submit}>
       {children}
       {state.error !== undefined && <Notice kind="error">{state.error}</Notice>}
-      <button type="submit" disabled={state.disabled}>
+      <Button type="submit" disabled={state.disabled}>
         {button}
-      </button>
+      </Button>
     </form>
   )
 }

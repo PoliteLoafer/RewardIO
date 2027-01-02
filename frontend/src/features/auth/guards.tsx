@@ -1,4 +1,5 @@
 import { type Location, Navigate, Outlet, useLocation } from 'react-router'
+import { Button } from '../../shared/Button.tsx'
 import { Card, Notice } from '../../shared/ui.tsx'
 import { useAuth } from './context.ts'
 
@@ -29,9 +30,9 @@ function SessionPending() {
   return (
     <Card title="Something went wrong">
       <Notice kind="error">{session.message}</Notice>
-      <button type="button" onClick={() => void refresh()}>
+      <Button onClick={() => void refresh()}>
         Try again
-      </button>
+      </Button>
     </Card>
   )
 }

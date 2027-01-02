@@ -1,11 +1,11 @@
-import { Link } from 'react-router'
+import { ButtonLink } from '../shared/Button.tsx'
 import { Card } from '../shared/ui.tsx'
 
 export function NotFoundPage() {
   return (
     <Card title="Page not found">
       <p>
-        <Link to="/">Go to the start page</Link>
+        <ButtonLink to="/">Go to the start page</ButtonLink>
       </p>
     </Card>
   )

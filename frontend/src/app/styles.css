@@ -69,25 +69,13 @@
     font-weight: 600;
   }
 
-  input,
-  button {
-    font: inherit;
+  input {
     padding: 0.5rem 0.75rem;
     border-radius: 0.5rem;
-  }
-
-  input {
     width: 100%;
     color: inherit;
     background: transparent;
     border: 1px solid var(--color-line);
-  }
-
-  button {
-    color: var(--color-on-brand);
-    background: var(--color-brand);
-    border: 1px solid transparent;
-    cursor: pointer;
   }
 
   dl {
@@ -151,17 +139,6 @@
     display: grid;
     gap: 0.25rem;
     margin-bottom: 1rem;
-  }
-
-  button.quiet {
-    color: var(--color-brand);
-    background: transparent;
-    border-color: currentcolor;
-  }
-
-  button:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
   }
 
   .hint,

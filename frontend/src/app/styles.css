@@ -14,8 +14,8 @@
 @import 'tailwindcss';
 
 /*
- * The colours of the design (Figma, "Home page"), read off the picture. Each one is also a utility
- * class: --color-brand gives bg-brand, text-brand and border-brand. The design has no dark version.
+ * The colours of the design (Figma, "Home page"), read off the picture. The design has no
+ * dark version.
  */
 @theme {
   --font-sans: Poppins, Montserrat, system-ui, sans-serif;
@@ -135,6 +135,55 @@
     display: grid;
     gap: 0.25rem;
     margin-bottom: 1rem;
+  }
+
+  /* Used by Button and ButtonLink. */
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.5rem 1.25rem;
+    font-weight: 600;
+    text-decoration: none;
+    border: 1px solid var(--color-brand);
+    border-radius: 0.75rem;
+    cursor: pointer;
+    transition:
+      background-color 0.15s,
+      border-color 0.15s;
+  }
+
+  .button-small {
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+
+  .button-primary {
+    color: var(--color-on-brand);
+    background: var(--color-brand);
+  }
+
+  .button-outline {
+    color: var(--color-brand);
+    background: var(--color-surface);
+  }
+
+  .button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  /* Only with a mouse: on a touch screen the hover colour would stay after a tap. */
+  @media (hover: hover) {
+    .button-primary:hover:not(:disabled) {
+      background: var(--color-brand-strong);
+      border-color: var(--color-brand-strong);
+    }
+
+    .button-outline:hover:not(:disabled) {
+      background: var(--color-brand-tint);
+    }
   }
 
   .hint,

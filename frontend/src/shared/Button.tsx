@@ -13,13 +13,14 @@ const BASE =
   'font-semibold no-underline transition-colors disabled:cursor-not-allowed disabled:opacity-60'
 
 const VARIANTS = {
-  primary: 'bg-brand text-on-brand not-disabled:hover:bg-brand-strong',
+  primary:
+    'bg-brand text-on-brand not-disabled:hover:border-brand-strong not-disabled:hover:bg-brand-strong',
   outline: 'bg-surface text-brand not-disabled:hover:bg-brand-tint',
 }
 
 const SIZES = {
   normal: 'px-5 py-2',
-  small: 'px-3 py-1 text-sm',
+  small: 'px-3 py-2 text-sm',
 }
 
 function look({ variant = 'primary', size = 'normal' }: Look) {
